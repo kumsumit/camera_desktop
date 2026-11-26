@@ -160,7 +160,7 @@ bool Camera::BuildPipeline(GError** error) {
     if (DeviceEnumerator::SupportsMjpeg(config_.device_path, w, h)) {
       pipeline_str = g_strdup_printf(
           "v4l2src device=%s "
-          "! image/jpeg,width=%d,height=%d "
+          "! capsfilter name=mjpeg_caps caps=image/jpeg,width=%d,height=%d "
           "! jpegdec ! videoconvert "
           "%s",
           config_.device_path.c_str(), w, h, preview_tail);
@@ -180,6 +180,18 @@ bool Camera::BuildPipeline(GError** error) {
 
   if (!pipeline_) {
     return false;
+  }
+
+  // Drop damaged MJPEG frames before they reach jpegdec. UVC webcams on a busy
+  // USB 2.0 bus occasionally deliver frames with lost data; jpegdec decodes
+  // them into shifted, colour-fringed rows (random distorted preview frames).
+  if (GstElement* mjpeg_caps = gst_bin_get_by_name(GST_BIN(pipeline_), "mjpeg_caps")) {
+    if (GstPad* pad = gst_element_get_static_pad(mjpeg_caps, "src")) {
+      gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER, Camera::OnMjpegBuffer,
+                        this, nullptr);
+      gst_object_unref(pad);
+    }
+    gst_object_unref(mjpeg_caps);
   }
 
   // Get the tee element (needed for recording branch attachment).
@@ -259,6 +271,43 @@ void Camera::RespondToPendingInit(bool success, const char* error_message) {
 
   g_object_unref(pending_init_call_);
   pending_init_call_ = nullptr;
+}
+
+// A complete JPEG ends with the End-Of-Image marker (FF D9). UVC drivers may pad
+// a frame with trailing bytes, so look at the tail rather than the last two.
+static bool MjpegHasEndMarker(const guint8* data, gsize size) {
+  if (size < 4) return false;
+  const gsize tail = size < 64 ? size : 64;
+  for (gsize i = size - 1; i > size - tail; i--) {
+    if (data[i - 1] == 0xFF && data[i] == 0xD9) return true;
+  }
+  return false;
+}
+
+GstPadProbeReturn Camera::OnMjpegBuffer(GstPad* /*pad*/,
+                                        GstPadProbeInfo* info,
+                                        gpointer user_data) {
+  Camera* self = static_cast<Camera*>(user_data);
+  GstBuffer* buffer = GST_PAD_PROBE_INFO_BUFFER(info);
+  if (!buffer) return GST_PAD_PROBE_OK;
+
+  bool damaged = GST_BUFFER_FLAG_IS_SET(buffer, GST_BUFFER_FLAG_CORRUPTED) ||
+                 GST_BUFFER_FLAG_IS_SET(buffer, GST_BUFFER_FLAG_DECODE_ONLY);
+  if (!damaged) {
+    GstMapInfo map;
+    if (gst_buffer_map(buffer, &map, GST_MAP_READ)) {
+      damaged = !MjpegHasEndMarker(map.data, map.size);
+      gst_buffer_unmap(buffer, &map);
+    }
+  }
+  if (!damaged) return GST_PAD_PROBE_OK;
+
+  const int dropped = ++self->dropped_frames_;
+  if (dropped == 1 || dropped % 50 == 0) {
+    g_warning("[camera_desktop] Camera %d: dropped %d damaged MJPEG frame(s)",
+              self->camera_id_, dropped);
+  }
+  return GST_PAD_PROBE_DROP;
 }
 
 GstFlowReturn Camera::OnNewSample(GstAppSink* sink, gpointer user_data) {
@@ -451,10 +500,10 @@ gboolean Camera::OnBusMessage(GstBus* bus, GstMessage* msg,
       gchar* debug = nullptr;
       gst_message_parse_error(msg, &err, &debug);
 
-      g_info("[camera_desktop] Camera %d: GStreamer error: %s (debug: %s)",
-             self->camera_id_,
-             err ? err->message : "unknown",
-             debug ? debug : "none");
+      g_warning("[camera_desktop] Camera %d: GStreamer error: %s (debug: %s)",
+                self->camera_id_,
+                err ? err->message : "unknown",
+                debug ? debug : "none");
 
       // C-2: load state_ atomically.
       CameraState s = self->state_.load();

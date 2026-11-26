@@ -598,26 +598,91 @@ class CameraDesktopPlugin extends CameraPlatform {
     );
   }
 
-  /// No-op for [FlashMode.off]; desktop cameras typically lack flash hardware.
-  @override
-  Future<void> setFlashMode(int cameraId, FlashMode mode) async {
-    if (mode == FlashMode.off) {
-      return;
+  // --- Camera controls: zoom, focus, exposure, flash ---
+  //
+  // Backed by V4L2 controls on Linux. A platform without native support (or a
+  // camera lacking the control) answers `unsupported`; setters then fall back
+  // to the old behavior: the default value is a no-op, anything else throws.
+
+  /// Calls a control method. Returns null when the platform or camera does
+  /// not support it.
+  Future<T?> _control<T>(
+    String method,
+    int cameraId, [
+    Map<String, Object?> args = const {},
+  ]) async {
+    try {
+      return await _channel.invokeMethod<T>(method, {
+        'cameraId': cameraId,
+        ...args,
+      });
+    } on MissingPluginException {
+      return null;
+    } on PlatformException catch (e) {
+      if (e.code == 'unsupported') return null;
+      throw CameraException(e.code, e.message);
     }
-    throw CameraException(
-      'setFlashMode',
-      'Flash mode is not supported on desktop.',
-    );
   }
 
-  /// No-op for [ExposureMode.auto] (the default); throws otherwise.
+  /// Which controls the camera behind [cameraId] supports. Keys: `zoom`,
+  /// `focusMode`, `exposureMode`, `exposureOffset`, `torch` (bool) plus
+  /// `minZoom`, `maxZoom`, `minExposureOffset`, `maxExposureOffset`,
+  /// `exposureOffsetStep` (double). Empty where unsupported.
+  Future<Map<String, Object?>> getControlCapabilities(int cameraId) async {
+    final result = await _control<Map<Object?, Object?>>(
+      'getControlCapabilities',
+      cameraId,
+    );
+    return {
+      for (final e in (result ?? const <Object?, Object?>{}).entries)
+        e.key! as String: e.value,
+    };
+  }
+
+  Future<double> _capabilityDouble(
+    int cameraId,
+    String key,
+    double fallback,
+  ) async {
+    final value = (await getControlCapabilities(cameraId))[key];
+    return value is num ? value.toDouble() : fallback;
+  }
+
+  /// [FlashMode.off] and [FlashMode.torch] are supported on cameras that
+  /// expose an LED; [FlashMode.auto] and [FlashMode.always] are not (webcams
+  /// have no strobe). [FlashMode.off] is always accepted.
+  @override
+  Future<void> setFlashMode(int cameraId, FlashMode mode) async {
+    if (mode == FlashMode.auto || mode == FlashMode.always) {
+      throw CameraException(
+        'setFlashMode',
+        'Only FlashMode.off and FlashMode.torch are supported on desktop.',
+      );
+    }
+    final ok = await _control<bool>('setFlashMode', cameraId, {
+      'torch': mode == FlashMode.torch,
+    });
+    if (ok != true && mode != FlashMode.off) {
+      throw CameraException(
+        'setFlashMode',
+        'This camera has no torch or flash.',
+      );
+    }
+  }
+
+  /// [ExposureMode.locked] freezes the exposure time the camera settled on.
+  /// [ExposureMode.auto] is always accepted.
   @override
   Future<void> setExposureMode(int cameraId, ExposureMode mode) async {
-    if (mode == ExposureMode.auto) return;
-    throw CameraException(
-      'setExposureMode',
-      'Exposure mode control is not supported on desktop.',
-    );
+    final ok = await _control<bool>('setExposureMode', cameraId, {
+      'auto': mode == ExposureMode.auto,
+    });
+    if (ok != true && mode != ExposureMode.auto) {
+      throw CameraException(
+        'setExposureMode',
+        'Exposure mode control is not supported by this camera.',
+      );
+    }
   }
 
   @override
@@ -629,25 +694,40 @@ class CameraDesktopPlugin extends CameraPlatform {
   }
 
   @override
-  Future<double> getMinExposureOffset(int cameraId) async => 0.0;
+  Future<double> getMinExposureOffset(int cameraId) =>
+      _capabilityDouble(cameraId, 'minExposureOffset', 0.0);
 
   @override
-  Future<double> getMaxExposureOffset(int cameraId) async => 0.0;
+  Future<double> getMaxExposureOffset(int cameraId) =>
+      _capabilityDouble(cameraId, 'maxExposureOffset', 0.0);
 
   @override
-  Future<double> getExposureOffsetStepSize(int cameraId) async => 0.0;
+  Future<double> getExposureOffsetStepSize(int cameraId) =>
+      _capabilityDouble(cameraId, 'exposureOffsetStep', 0.0);
 
+  /// Returns the offset (in EV) the camera actually applied, or 0.0 when the
+  /// camera has no exposure compensation.
   @override
-  Future<double> setExposureOffset(int cameraId, double offset) async => 0.0;
+  Future<double> setExposureOffset(int cameraId, double offset) async {
+    final applied = await _control<double>('setExposureOffset', cameraId, {
+      'offset': offset,
+    });
+    return applied ?? 0.0;
+  }
 
-  /// No-op for [FocusMode.auto] (the default); throws otherwise.
+  /// [FocusMode.locked] stops autofocus at the current lens position.
+  /// [FocusMode.auto] is always accepted.
   @override
   Future<void> setFocusMode(int cameraId, FocusMode mode) async {
-    if (mode == FocusMode.auto) return;
-    throw CameraException(
-      'setFocusMode',
-      'Focus mode control is not supported on desktop.',
-    );
+    final ok = await _control<bool>('setFocusMode', cameraId, {
+      'auto': mode == FocusMode.auto,
+    });
+    if (ok != true && mode != FocusMode.auto) {
+      throw CameraException(
+        'setFocusMode',
+        'Focus mode control is not supported by this camera.',
+      );
+    }
   }
 
   @override
@@ -659,17 +739,22 @@ class CameraDesktopPlugin extends CameraPlatform {
   }
 
   @override
-  Future<double> getMinZoomLevel(int cameraId) async => 1.0;
+  Future<double> getMinZoomLevel(int cameraId) =>
+      _capabilityDouble(cameraId, 'minZoom', 1.0);
 
   @override
-  Future<double> getMaxZoomLevel(int cameraId) async => 1.0;
+  Future<double> getMaxZoomLevel(int cameraId) =>
+      _capabilityDouble(cameraId, 'maxZoom', 1.0);
 
+  /// Zoom is a ratio between [getMinZoomLevel] and [getMaxZoomLevel]. On
+  /// cameras without zoom only 1.0 is accepted.
   @override
   Future<void> setZoomLevel(int cameraId, double zoom) async {
-    if (zoom != 1.0) {
+    final ok = await _control<bool>('setZoomLevel', cameraId, {'zoom': zoom});
+    if (ok != true && zoom != 1.0) {
       throw CameraException(
         'setZoomLevel',
-        'Zoom is not supported on desktop. Only 1.0 is accepted.',
+        'Zoom is not supported by this camera. Only 1.0 is accepted.',
       );
     }
   }

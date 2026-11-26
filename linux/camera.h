@@ -89,6 +89,9 @@ class Camera {
   // Toggles horizontal mirroring on the live video feed.
   void SetMirror(bool mirrored);
 
+  // V4L2 device node this camera streams from (not a /dev path for PipeWire).
+  const std::string& DevicePath() const { return config_.device_path; }
+
   // Tears down the pipeline and releases all resources.
   void Dispose();
 
@@ -98,6 +101,8 @@ class Camera {
 
   // GStreamer callbacks (static with user_data = Camera*).
   static GstFlowReturn OnNewSample(GstAppSink* sink, gpointer user_data);
+  static GstPadProbeReturn OnMjpegBuffer(GstPad* pad, GstPadProbeInfo* info,
+                                         gpointer user_data);
   static gboolean OnBusMessage(GstBus* bus, GstMessage* msg,
                                gpointer user_data);
   static gboolean OnInitTimeout(gpointer user_data);
@@ -132,6 +137,8 @@ class Camera {
 
   // Written from the GStreamer streaming thread; read from main thread. (C-2)
   std::atomic<bool> first_frame_received_;
+  // Damaged MJPEG frames dropped before decoding (see OnMjpegBuffer).
+  std::atomic<int> dropped_frames_{0};
 
   // Read from GStreamer streaming thread, written from main thread. (C-3)
   std::atomic<bool> preview_paused_;

@@ -7,6 +7,7 @@ import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
 import 'package:media_kit/media_kit.dart';
 
+import 'camera_controls_panel.dart';
 import 'gallery_page.dart';
 import 'photo_viewer_page.dart';
 import 'recent_media.dart';
@@ -322,6 +323,14 @@ class _CameraExamplePageState extends State<CameraExamplePage> {
     return Stack(
       children: [
         Center(child: CameraPreview(_controller!)),
+        Positioned(
+          left: 16,
+          bottom: 16,
+          child: CameraControlsPanel(
+            key: ValueKey(_controller),
+            controller: _controller!,
+          ),
+        ),
         if (_isRecording)
           Positioned(
             top: 16,

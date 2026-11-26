@@ -8,6 +8,10 @@
 * Cap MethodChannel fallback image-stream frames queued for the platform thread on Linux and Windows, so a stalled UI thread no longer accumulates unbounded frame copies.
 * Document the image stream format and mirroring in the README.
 * Add native pixel-helper unit tests (Linux and Windows) and end-to-end CI jobs that stream from a virtual red camera (v4l2loopback on Linux, a test-only fake Media Foundation source on Windows) and check the bytes are really BGRA.
+* Fix distorted preview frames on Linux UVC webcams: damaged MJPEG frames (flagged corrupted or missing the JPEG end marker) are now dropped before `jpegdec` instead of being decoded into shifted, colour-fringed rows. A warning is logged for the first drop and every 50th after.
+* Linux: set the plugin's RPATH to `$ORIGIN` so GStreamer libraries bundled next to it in `lib/` are found.
+* Linux: log GStreamer pipeline errors at warning level so failures (device busy, USB stream errors) are visible without `G_MESSAGES_DEBUG`.
+* Linux: add zoom, focus mode, exposure mode, exposure offset and torch control through V4L2 controls, plus `getControlCapabilities(cameraId)` to see what a camera supports. Cameras without a control keep the previous behavior (defaults accepted, other values throw). Focus/exposure points and `FlashMode.auto`/`always` stay unsupported; macOS and Windows are unchanged.
 
 ## 1.2.2
 

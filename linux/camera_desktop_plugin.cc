@@ -12,6 +12,7 @@
 #include "camera.h"
 #include "device_enumerator.h"
 #include "pipewire_portal.h"
+#include "v4l2_controls.h"
 
 int64_t camera_desktop_ffi_register_stream_handle(Camera* camera);
 void camera_desktop_ffi_release_stream_handle(int64_t stream_handle);
@@ -348,6 +349,127 @@ static void handle_set_mirror(CameraDesktopPlugin* self,
   fl_method_call_respond_success(method_call, fl_value_new_null(), nullptr);
 }
 
+// --- Camera controls (zoom, focus, exposure, torch) ---
+//
+// Setters answer `true` when the hardware took the value and the error code
+// "unsupported" when the camera lacks the control, which Dart maps to its
+// default behavior.
+
+static void respond_unsupported(FlMethodCall* method_call,
+                                const char* message) {
+  fl_method_call_respond_error(method_call, "unsupported", message, nullptr,
+                               nullptr);
+}
+
+static double arg_double(FlValue* args, const char* key, double fallback) {
+  FlValue* v = fl_value_lookup_string(args, key);
+  if (!v) return fallback;
+  if (fl_value_get_type(v) == FL_VALUE_TYPE_FLOAT) return fl_value_get_float(v);
+  if (fl_value_get_type(v) == FL_VALUE_TYPE_INT) {
+    return static_cast<double>(fl_value_get_int(v));
+  }
+  return fallback;
+}
+
+static void handle_get_control_capabilities(CameraDesktopPlugin* self,
+                                            FlMethodCall* method_call) {
+  Camera* camera = find_camera(self, method_call);
+  if (!camera) return;
+  auto caps = v4l2_controls::Query(camera->DevicePath());
+  g_autoptr(FlValue) result = fl_value_new_map();
+  fl_value_set_string_take(result, "zoom", fl_value_new_bool(caps.zoom));
+  fl_value_set_string_take(result, "minZoom", fl_value_new_float(caps.min_zoom));
+  fl_value_set_string_take(result, "maxZoom", fl_value_new_float(caps.max_zoom));
+  fl_value_set_string_take(result, "focusMode",
+                           fl_value_new_bool(caps.focus_auto));
+  fl_value_set_string_take(result, "exposureMode",
+                           fl_value_new_bool(caps.exposure_mode));
+  fl_value_set_string_take(result, "exposureOffset",
+                           fl_value_new_bool(caps.exposure_offset));
+  fl_value_set_string_take(result, "minExposureOffset",
+                           fl_value_new_float(caps.min_ev));
+  fl_value_set_string_take(result, "maxExposureOffset",
+                           fl_value_new_float(caps.max_ev));
+  fl_value_set_string_take(result, "exposureOffsetStep",
+                           fl_value_new_float(caps.ev_step));
+  fl_value_set_string_take(result, "torch", fl_value_new_bool(caps.torch));
+  fl_method_call_respond_success(method_call, result, nullptr);
+}
+
+static void handle_set_zoom_level(CameraDesktopPlugin* self,
+                                  FlMethodCall* method_call) {
+  Camera* camera = find_camera(self, method_call);
+  if (!camera) return;
+  FlValue* args = fl_method_call_get_args(method_call);
+  double applied = 1.0;
+  if (!v4l2_controls::SetZoom(camera->DevicePath(),
+                              arg_double(args, "zoom", 1.0), &applied)) {
+    respond_unsupported(method_call, "This camera does not support zoom.");
+    return;
+  }
+  fl_method_call_respond_success(method_call, fl_value_new_bool(true), nullptr);
+}
+
+static void handle_set_focus_mode(CameraDesktopPlugin* self,
+                                  FlMethodCall* method_call) {
+  Camera* camera = find_camera(self, method_call);
+  if (!camera) return;
+  FlValue* args = fl_method_call_get_args(method_call);
+  FlValue* auto_val = fl_value_lookup_string(args, "auto");
+  bool enabled = auto_val ? fl_value_get_bool(auto_val) : true;
+  if (!v4l2_controls::SetAutoFocus(camera->DevicePath(), enabled)) {
+    respond_unsupported(method_call, "This camera does not support focus control.");
+    return;
+  }
+  fl_method_call_respond_success(method_call, fl_value_new_bool(true), nullptr);
+}
+
+static void handle_set_exposure_mode(CameraDesktopPlugin* self,
+                                     FlMethodCall* method_call) {
+  Camera* camera = find_camera(self, method_call);
+  if (!camera) return;
+  FlValue* args = fl_method_call_get_args(method_call);
+  FlValue* auto_val = fl_value_lookup_string(args, "auto");
+  bool enabled = auto_val ? fl_value_get_bool(auto_val) : true;
+  if (!v4l2_controls::SetAutoExposure(camera->DevicePath(), enabled)) {
+    respond_unsupported(method_call,
+                        "This camera does not support exposure control.");
+    return;
+  }
+  fl_method_call_respond_success(method_call, fl_value_new_bool(true), nullptr);
+}
+
+static void handle_set_exposure_offset(CameraDesktopPlugin* self,
+                                       FlMethodCall* method_call) {
+  Camera* camera = find_camera(self, method_call);
+  if (!camera) return;
+  FlValue* args = fl_method_call_get_args(method_call);
+  double applied = 0.0;
+  if (!v4l2_controls::SetExposureOffset(camera->DevicePath(),
+                                        arg_double(args, "offset", 0.0),
+                                        &applied)) {
+    respond_unsupported(method_call,
+                        "This camera does not support exposure compensation.");
+    return;
+  }
+  fl_method_call_respond_success(method_call, fl_value_new_float(applied),
+                                 nullptr);
+}
+
+static void handle_set_flash_mode(CameraDesktopPlugin* self,
+                                  FlMethodCall* method_call) {
+  Camera* camera = find_camera(self, method_call);
+  if (!camera) return;
+  FlValue* args = fl_method_call_get_args(method_call);
+  FlValue* torch_val = fl_value_lookup_string(args, "torch");
+  bool on = torch_val ? fl_value_get_bool(torch_val) : false;
+  if (!v4l2_controls::SetTorch(camera->DevicePath(), on)) {
+    respond_unsupported(method_call, "This camera has no torch or flash.");
+    return;
+  }
+  fl_method_call_respond_success(method_call, fl_value_new_bool(true), nullptr);
+}
+
 static void handle_dispose(CameraDesktopPlugin* self,
                            FlMethodCall* method_call) {
   FlValue* args = fl_method_call_get_args(method_call);
@@ -394,6 +516,18 @@ static void camera_desktop_plugin_handle_method_call(
     handle_resume_preview(self, method_call);
   } else if (strcmp(method, "setMirror") == 0) {
     handle_set_mirror(self, method_call);
+  } else if (strcmp(method, "getControlCapabilities") == 0) {
+    handle_get_control_capabilities(self, method_call);
+  } else if (strcmp(method, "setZoomLevel") == 0) {
+    handle_set_zoom_level(self, method_call);
+  } else if (strcmp(method, "setFocusMode") == 0) {
+    handle_set_focus_mode(self, method_call);
+  } else if (strcmp(method, "setExposureMode") == 0) {
+    handle_set_exposure_mode(self, method_call);
+  } else if (strcmp(method, "setExposureOffset") == 0) {
+    handle_set_exposure_offset(self, method_call);
+  } else if (strcmp(method, "setFlashMode") == 0) {
+    handle_set_flash_mode(self, method_call);
   } else if (strcmp(method, "dispose") == 0) {
     handle_dispose(self, method_call);
   } else {

@@ -11,12 +11,20 @@ dependencies:
   camera: ^0.12.0
   camera_desktop:
     path: ../
-  camera_platform_interface: ^2.8.0
+  camera_platform_interface:
+    git: https://github.com/kumsumit/camera_platform_interface.git
   media_kit: ^1.2.6
   media_kit_video: ^2.0.1
   media_kit_libs_windows_video: ^1.0.9
   media_kit_libs_macos_video: ^1.1.4
   media_kit_libs_linux: ^1.2.1
+
+# The plugin depends on forks of these; camera (and others) must resolve to them.
+dependency_overrides:
+  camera_platform_interface:
+    git: https://github.com/kumsumit/camera_platform_interface.git
+  plugin_platform_interface:
+    git: https://github.com/kumsumit/plugin_platform_interface.git
 
 dev_dependencies:
   integration_test:

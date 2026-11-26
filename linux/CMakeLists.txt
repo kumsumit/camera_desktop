@@ -10,6 +10,7 @@ list(APPEND PLUGIN_SOURCES
   "camera_texture.cc"
   "camera.cc"
   "device_enumerator.cc"
+  "v4l2_controls.cc"
   "photo_handler.cc"
   "record_handler.cc"
   "image_stream_ffi.cc"
@@ -22,8 +23,11 @@ add_library(${PLUGIN_NAME} SHARED
 
 apply_standard_settings(${PLUGIN_NAME})
 
+# Find bundled GStreamer libraries next to this plugin in lib/.
 set_target_properties(${PLUGIN_NAME} PROPERTIES
-  CXX_VISIBILITY_PRESET hidden)
+  CXX_VISIBILITY_PRESET hidden
+  BUILD_WITH_INSTALL_RPATH ON
+  INSTALL_RPATH "$ORIGIN")
 target_compile_definitions(${PLUGIN_NAME} PRIVATE FLUTTER_PLUGIN_IMPL)
 
 target_include_directories(${PLUGIN_NAME} INTERFACE

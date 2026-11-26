@@ -209,14 +209,94 @@ void main() {
       expect(log.last.method, 'stopImageStream');
     });
 
-    test('setFlashMode off is no-op, others throw', () async {
-      // FlashMode.off is silently accepted.
+    test('setFlashMode off is no-op, others throw when unsupported', () async {
       await plugin.setFlashMode(1, FlashMode.off);
-      // Non-off flash modes throw.
       expect(
         () => plugin.setFlashMode(1, FlashMode.torch),
         throwsA(isA<CameraException>()),
       );
+      expect(
+        () => plugin.setFlashMode(1, FlashMode.always),
+        throwsA(isA<CameraException>()),
+      );
+    });
+
+    group('with native camera controls', () {
+      void mockControls(Map<String, Object?> caps) {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(channel, (MethodCall call) async {
+              log.add(call);
+              switch (call.method) {
+                case 'getControlCapabilities':
+                  return caps;
+                case 'setExposureOffset':
+                  return 0.5;
+                case 'setZoomLevel':
+                case 'setFocusMode':
+                case 'setExposureMode':
+                case 'setFlashMode':
+                  return true;
+              }
+              return null;
+            });
+      }
+
+      test('zoom range and setter use the native control', () async {
+        mockControls({'minZoom': 1.0, 'maxZoom': 5.0});
+        expect(await plugin.getMinZoomLevel(1), 1.0);
+        expect(await plugin.getMaxZoomLevel(1), 5.0);
+        await plugin.setZoomLevel(1, 3.0);
+        expect(log.last.method, 'setZoomLevel');
+        expect(log.last.arguments, {'cameraId': 1, 'zoom': 3.0});
+      });
+
+      test('focus and exposure modes are sent as auto flags', () async {
+        mockControls({});
+        await plugin.setFocusMode(1, FocusMode.locked);
+        expect(log.last.arguments, {'cameraId': 1, 'auto': false});
+        await plugin.setExposureMode(1, ExposureMode.auto);
+        expect(log.last.arguments, {'cameraId': 1, 'auto': true});
+        await plugin.setExposureMode(1, ExposureMode.locked);
+        expect(log.last.arguments, {'cameraId': 1, 'auto': false});
+      });
+
+      test('exposure offset range and setter', () async {
+        mockControls({
+          'minExposureOffset': -2.0,
+          'maxExposureOffset': 2.0,
+          'exposureOffsetStep': 0.5,
+        });
+        expect(await plugin.getMinExposureOffset(1), -2.0);
+        expect(await plugin.getMaxExposureOffset(1), 2.0);
+        expect(await plugin.getExposureOffsetStepSize(1), 0.5);
+        expect(await plugin.setExposureOffset(1, 0.4), 0.5);
+      });
+
+      test('torch maps to the native flag; auto/always throw', () async {
+        mockControls({});
+        await plugin.setFlashMode(1, FlashMode.torch);
+        expect(log.last.arguments, {'cameraId': 1, 'torch': true});
+        await plugin.setFlashMode(1, FlashMode.off);
+        expect(log.last.arguments, {'cameraId': 1, 'torch': false});
+        expect(
+          () => plugin.setFlashMode(1, FlashMode.auto),
+          throwsA(isA<CameraException>()),
+        );
+      });
+
+      test('unsupported error code falls back to defaults', () async {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(channel, (MethodCall call) async {
+              throw PlatformException(code: 'unsupported');
+            });
+        await plugin.setZoomLevel(1, 1.0);
+        await plugin.setFocusMode(1, FocusMode.auto);
+        expect(
+          () => plugin.setZoomLevel(1, 2.0),
+          throwsA(isA<CameraException>()),
+        );
+        expect(await plugin.getMaxZoomLevel(1), 1.0);
+      });
     });
 
     test('setExposureMode auto is no-op, locked throws', () async {

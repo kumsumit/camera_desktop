@@ -215,17 +215,40 @@ final caps = await CameraDesktopPlugin().getPlatformCapabilities();
 This is useful when building UIs that conditionally expose controls based on the
 running platform.
 
+## Camera Controls (Linux)
+
+`setZoomLevel`, `setFocusMode` (`auto` / `locked`), `setExposureMode`
+(`auto` / `locked`), `setExposureOffset` and `setFlashMode` (`off` / `torch`)
+drive V4L2 controls. Which ones work depends on the camera: most webcams offer
+none or a few, so query first:
+
+```dart
+final plugin = CameraDesktopPlugin();
+final caps = await plugin.getControlCapabilities(cameraId);
+// caps['zoom'], caps['focusMode'], caps['exposureMode'],
+// caps['exposureOffset'], caps['torch'] -> bool
+// caps['minZoom'] / ['maxZoom'], caps['minExposureOffset'] / ['maxExposureOffset']
+```
+
+- `getMinZoomLevel` / `getMaxZoomLevel` and the exposure offset range come from
+  the camera; without the control they stay 1.0 and 0.0.
+- Locking exposure keeps the exposure time the camera had settled on.
+- Setting the default (`auto` focus/exposure, zoom 1.0, flash off) never throws;
+  any other value throws `CameraException` when the camera lacks the control.
+- macOS and Windows do not implement these controls yet and keep the previous
+  behavior.
+
 ## Limitations
 
 Desktop cameras generally do not support mobile-oriented features:
 
-- Flash/torch control
 - Exposure/focus point selection
-- Zoom (beyond 1.0x)
+- `FlashMode.auto` / `FlashMode.always` (webcams have no strobe)
 - Device orientation changes
 - Pause/resume video recording
 
-These methods either no-op or throw `CameraException` as appropriate.
+Zoom, focus, exposure and torch are available on **Linux** for cameras that
+expose the matching V4L2 control (see below). These methods either no-op or throw `CameraException` as appropriate.
 
 `fps`, `videoBitrate`, and `audioBitrate` are applied at initialization and cannot
 be changed on a running controller. To update them, `dispose()` the controller and
