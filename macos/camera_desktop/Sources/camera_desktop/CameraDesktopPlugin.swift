@@ -65,8 +65,15 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
         switch call.method {
         case "availableCameras":
             handleAvailableCameras(result: result)
+        case "availableMicrophones":
+            handleAvailableMicrophones(result: result)
         case "getPlatformCapabilities":
             handleGetPlatformCapabilities(result: result)
+        case "supportsCaptureFormatSelection":
+            // Every macOS camera lists its formats (AVCaptureDevice.formats).
+            result(true)
+        case "availableCaptureFormats":
+            handleAvailableCaptureFormats(call: call, result: result)
         case "create":
             handleCreate(call: call, result: result)
         case "initialize":
@@ -101,6 +108,7 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
             "supportsMirrorControl": true,
             "supportsVideoFpsControl": true,
             "supportsVideoBitrateControl": true,
+            "supportsAudioBitrateControl": true,
         ])
     }
 
@@ -120,6 +128,45 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
         }
     }
 
+    private func handleAvailableMicrophones(result: @escaping FlutterResult) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let list = DeviceEnumerator.enumerateMicrophones().map {
+                ["id": $0.id, "name": $0.name, "isDefault": $0.isDefault] as [String: Any]
+            }
+            DispatchQueue.main.async {
+                result(list)
+            }
+        }
+    }
+
+    /// The formats a camera offers, in its own order
+    /// (`CameraDesktopPlugin.availableCaptureFormats`).
+    private func handleAvailableCaptureFormats(call: FlutterMethodCall,
+                                               result: @escaping FlutterResult) {
+        guard let name = (call.arguments as? [String: Any])?["cameraName"] as? String,
+              let deviceId = DeviceEnumerator.extractDeviceId(from: name) else {
+            result(FlutterError(code: "invalid_camera_name",
+                                message: "Could not extract device ID from camera name",
+                                details: nil))
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let device = AVCaptureDevice.captureDevices(mediaType: .video)
+                .first(where: { $0.uniqueID == deviceId })
+            let formats = device?.formats
+                .map { CaptureFormatChooser.map(CaptureFormatChooser.candidate($0)) }
+            DispatchQueue.main.async {
+                if let formats = formats {
+                    result(formats)
+                } else {
+                    result(FlutterError(code: "no_camera",
+                                        message: "No camera device found for ID: \(deviceId)",
+                                        details: nil))
+                }
+            }
+        }
+    }
+
     private func handleCreate(call: FlutterMethodCall, result: @escaping FlutterResult) {
         guard let args = call.arguments as? [String: Any],
               let cameraName = args["cameraName"] as? String,
@@ -131,6 +178,10 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
         }
 
         let enableAudio = args["enableAudio"] as? Bool ?? false
+        // The camera's frame rate, if the app asked for one (unclamped: the
+        // session falls back to a rate the camera supports).
+        // targetFps below is the recording encoder's rate.
+        let requestedFps = (args["fps"] as? NSNumber).map(\.doubleValue).flatMap { $0 > 0 ? $0 : nil }
         var targetFps = 30
         if let fps = args["fps"] as? Int {
             targetFps = fps
@@ -183,7 +234,8 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
             enableAudio: enableAudio,
             targetFps: targetFps,
             targetBitrate: targetBitrate,
-            audioBitrate: targetAudioBitrate
+            audioBitrate: targetAudioBitrate,
+            requestedFps: requestedFps
         )
 
         let session = CameraSession(
@@ -213,7 +265,26 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
 
     private func handleInitialize(call: FlutterMethodCall, result: @escaping FlutterResult) {
         guard let session = findSession(call: call, result: result) else { return }
-        session.initialize(result: result)
+        let args = call.arguments as? [String: Any]
+        let pixelFormat = CameraSession.pixelFormat(
+            forImageFormatGroup: args?["imageFormatGroup"] as? String,
+            fullRange: args?["yuv420Range"] as? String == "full")
+        var captureFormat: CaptureFormatChooser.Request?
+        if let map = args?["captureFormat"] as? [String: Any] {
+            guard let request = CaptureFormatChooser.Request(map: map) else {
+                result(FlutterError(code: "invalid_args",
+                                    message: "Malformed captureFormat request: \(map)",
+                                    details: nil))
+                return
+            }
+            captureFormat = request
+        }
+        session.initialize(pixelFormat: pixelFormat,
+                           fixedFrameRate: args?["fixedFrameRate"] as? Bool ?? false,
+                           captureFormat: captureFormat,
+                           mirror: args?["mirror"] as? Bool ?? true,
+                           microphoneId: args?["microphoneId"] as? String,
+                           result: result)
     }
 
     private func handleTakePicture(call: FlutterMethodCall, result: @escaping FlutterResult) {
@@ -275,8 +346,10 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
                                 details: nil))
             return
         }
-        session.setMirror(mirrored: mirrored)
-        result(nil)
+        // Reply once it is applied, so `await setMirror` means it has.
+        session.setMirror(mirrored: mirrored) {
+            DispatchQueue.main.async { result(nil) }
+        }
     }
 
     private func handleDispose(call: FlutterMethodCall, result: @escaping FlutterResult) {

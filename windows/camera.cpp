@@ -2,7 +2,9 @@
 
 #include <comdef.h>
 #include <flutter/standard_method_codec.h>
+#include <mferror.h>
 #include <mfobjects.h>
+#include <mmdeviceapi.h>
 #include <objbase.h>
 #include <windows.h>
 
@@ -10,8 +12,11 @@
 #include <cstring>
 #include <sstream>
 
+#include "capture_formats.h"
 #include "fake_camera_source.h"
+#include "frame_rate_selection.h"
 #include "logging.h"
+#include "microphones.h"
 #include "photo_handler.h"
 #include "pixel_utils.h"
 
@@ -104,21 +109,25 @@ namespace {
 // per-mode diagnostics.
 constexpr bool kVerboseMediaTypeLog = false;
 
-// Finds the best available device media type for the given stream that is
-// at or below max_height and at or above min_framerate.
-// Prefers higher resolution; among equal resolutions, higher frame rate.
+// Finds the device media type to use for the given stream: the size the
+// resolution preset selects (the biggest at or below max_height among modes
+// at or above min_framerate, else at any rate, else the smallest), at the
+// highest rate, or, when requested_fps > 0 (MediaSettings.fps), at the
+// supported rate for requested_fps. False only when the stream has no
+// media types. See frame_rate_selection::SelectMode.
 bool FindBestMediaType(DWORD stream_index, IMFCaptureSource* source,
                        IMFMediaType** out_type, uint32_t max_height,
                        uint32_t* out_width, uint32_t* out_height,
                        float* out_fps = nullptr,
-                       float min_framerate = 15.0f) {
+                       float min_framerate = 15.0f,
+                       double requested_fps = 0.0) {
   DebugLog("FindBestMediaType: stream=" + std::to_string(stream_index) +
            " max_height=" + std::to_string(max_height) +
-           " min_fps=" + std::to_string(static_cast<int>(min_framerate)));
+           " min_fps=" + std::to_string(static_cast<int>(min_framerate)) +
+           " requested_fps=" + std::to_string(requested_fps));
 
-  ComPtr<IMFMediaType> best;
-  uint32_t best_w = 0, best_h = 0;
-  float best_fps = 0.0f;
+  std::vector<frame_rate_selection::Mode> modes;
+  std::vector<ComPtr<IMFMediaType>> types;
   int examined = 0;
   int rej_no_rate = 0, rej_fps = 0, rej_no_size = 0, rej_height = 0;
 
@@ -137,15 +146,7 @@ bool FindBestMediaType(DWORD stream_index, IMFCaptureSource* source,
                  "] rejected (no frame rate attribute)");
       continue;
     }
-    float fps = static_cast<float>(num) / static_cast<float>(den);
-    if (fps < min_framerate) {
-      ++rej_fps;
-      if (kVerboseMediaTypeLog)
-        DebugLog("FindBestMediaType: type[" + std::to_string(i) +
-                 "] rejected (fps=" + std::to_string(fps) +
-                 " < min=" + std::to_string(min_framerate) + ")");
-      continue;
-    }
+    const double fps = static_cast<double>(num) / static_cast<double>(den);
 
     UINT32 w = 0, h = 0;
     if (FAILED(MFGetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, &w, &h))) {
@@ -155,37 +156,39 @@ bool FindBestMediaType(DWORD stream_index, IMFCaptureSource* source,
                  "] rejected (no frame size attribute)");
       continue;
     }
-    if (h > max_height) {
+    // Counted for the log only; SelectMode applies these limits (and falls
+    // back past them when no mode is within them).
+    if (fps < min_framerate) {
+      ++rej_fps;
+    } else if (h > max_height) {
       ++rej_height;
-      if (kVerboseMediaTypeLog)
-        DebugLog("FindBestMediaType: type[" + std::to_string(i) + "] " +
-                 std::to_string(w) + "x" + std::to_string(h) +
-                 " rejected (height > max " + std::to_string(max_height) + ")");
-      continue;
     }
-
-    if (w > best_w || h > best_h || (w == best_w && h == best_h && fps > best_fps)) {
-      type.CopyTo(&best);
-      best_w = w;
-      best_h = h;
-      best_fps = fps;
-    }
+    if (kVerboseMediaTypeLog)
+      DebugLog("FindBestMediaType: type[" + std::to_string(i) + "] " +
+               std::to_string(w) + "x" + std::to_string(h) + "@" +
+               std::to_string(fps));
+    modes.push_back({w, h, fps});
+    types.push_back(type);
   }
 
+  const int best = frame_rate_selection::SelectMode(
+      modes, max_height, static_cast<double>(min_framerate), requested_fps);
+
   DebugLog("FindBestMediaType: examined " + std::to_string(examined) +
-           " type(s) (rejected " + std::to_string(rej_fps) + " fps, " +
-           std::to_string(rej_height) + " height, " +
+           " type(s) (below min fps " + std::to_string(rej_fps) +
+           ", above max height " + std::to_string(rej_height) + ", " +
            std::to_string(rej_no_rate) + " no-rate, " +
            std::to_string(rej_no_size) + " no-size), best=" +
-           (best ? std::to_string(best_w) + "x" + std::to_string(best_h) +
-                       "@" + std::to_string(static_cast<int>(best_fps + 0.5f)) + "fps"
-                 : "none"));
+           (best >= 0 ? std::to_string(modes[best].width) + "x" +
+                            std::to_string(modes[best].height) + "@" +
+                            std::to_string(modes[best].fps) + "fps"
+                      : "none"));
 
-  if (!best) return false;
-  best.CopyTo(out_type);
-  if (out_width)  *out_width  = best_w;
-  if (out_height) *out_height = best_h;
-  if (out_fps)    *out_fps    = best_fps;
+  if (best < 0) return false;
+  types[best].CopyTo(out_type);
+  if (out_width)  *out_width  = modes[best].width;
+  if (out_height) *out_height = modes[best].height;
+  if (out_fps)    *out_fps    = static_cast<float>(modes[best].fps);
   return true;
 }
 
@@ -245,14 +248,7 @@ int64_t Camera::RegisterTexture() {
 // ============================================================================
 
 uint32_t Camera::MaxPreviewHeightForPreset() const {
-  switch (config_.resolution_preset) {
-    case 0:  return 240;
-    case 1:  return 480;
-    case 2:  return 720;
-    case 3:  return 720;
-    case 4:  return 1080;
-    default: return 0xFFFFFFFF;
-  }
+  return capture_format::PresetMaxHeight(config_.resolution_preset);
 }
 
 uint32_t Camera::MaxRecordHeightForPreset() const {
@@ -291,6 +287,20 @@ int Camera::InitElapsedMs() const {
 
 HRESULT Camera::CreateCaptureEngine() {
   create_start_ = std::chrono::steady_clock::now();
+
+  // CameraDesktopSettings.microphoneId: exactly this microphone, or fail.
+  auto microphone_unavailable = [this](HRESULT hr) {
+    init_error_code_ = "microphone_unavailable";
+    init_error_message_ =
+        "Could not open the microphone " + WstrToUtf8(microphone_id_);
+    DebugLog("CreateCaptureEngine: " + init_error_message_ + " " +
+             HrToString(hr));
+    return hr;
+  };
+  if (!microphone_id_.empty() && !microphones::IsAvailable(microphone_id_)) {
+    return microphone_unavailable(MF_E_NOT_FOUND);
+  }
+
   // Create the engine class factory.
   ComPtr<IMFCaptureEngineClassFactory> factory;
   HRESULT hr = CoCreateInstance(CLSID_MFCaptureEngineClassFactory, nullptr,
@@ -382,65 +392,38 @@ HRESULT Camera::CreateCaptureEngine() {
   DebugLog("init-timing: +" + std::to_string(InitElapsedMs()) +
            "ms after MFCreateDeviceSource (camera opened)");
 
-  // Audio device source, best-effort (non-fatal).
+  // Before the engine starts, so the camera streams at the held rate from its
+  // first frame.
+  HoldFrameRate(video_source.Get());
+
+  // Audio device source, best-effort (non-fatal) unless one was chosen.
   ComPtr<IMFMediaSource> audio_source;
   if (config_.enable_audio) {
-    DebugLog("CreateCaptureEngine: enumerating audio devices");
-    ComPtr<IMFAttributes> aud_enum_attrs;
-    if (SUCCEEDED(MFCreateAttributes(&aud_enum_attrs, 1)) &&
-        SUCCEEDED(aud_enum_attrs->SetGUID(
+    // The default device: the first enumerated one can be a virtual one that records silence.
+    // The endpoint ID and role attributes must not be combined.
+    ComPtr<IMFAttributes> aud_attrs;
+    if (SUCCEEDED(MFCreateAttributes(&aud_attrs, 2)) &&
+        SUCCEEDED(aud_attrs->SetGUID(
             MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
-            MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_GUID))) {
-      IMFActivate** devices = nullptr;
-      UINT32 count = 0;
-      const bool enum_ok = SUCCEEDED(
-          MFEnumDeviceSources(aud_enum_attrs.Get(), &devices, &count));
-      if (enum_ok) {
-        DebugLog("CreateCaptureEngine: audio enumeration found " +
-                 std::to_string(count) + " device(s)");
-      } else {
-        DebugLog("CreateCaptureEngine: audio MFEnumDeviceSources failed");
-      }
-      if (enum_ok && count > 0) {
-        // Log the friendly name of the first (selected) audio device.
-        WCHAR* audio_name = nullptr;
-        UINT32 audio_name_len = 0;
-        if (SUCCEEDED(devices[0]->GetAllocatedString(
-                MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
-                &audio_name, &audio_name_len)) && audio_name) {
-          DebugLog("CreateCaptureEngine: selecting audio device[0]=" +
-                   WstrToUtf8(audio_name));
-          CoTaskMemFree(audio_name);
-        }
-
-        LPWSTR ep_id = nullptr;
-        UINT32  ep_id_size = 0;
-        if (SUCCEEDED(devices[0]->GetAllocatedString(
-                MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_ENDPOINT_ID,
-                &ep_id, &ep_id_size))) {
-          ComPtr<IMFAttributes> aud_src_attrs;
-          if (SUCCEEDED(MFCreateAttributes(&aud_src_attrs, 2)) &&
-              SUCCEEDED(aud_src_attrs->SetGUID(
-                  MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
-                  MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_GUID)) &&
-              SUCCEEDED(aud_src_attrs->SetString(
-                  MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_ENDPOINT_ID,
-                  ep_id))) {
-            HRESULT aud_hr =
-                MFCreateDeviceSource(aud_src_attrs.Get(), &audio_source);
-            if (FAILED(aud_hr)) {
-              DebugLog("CreateCaptureEngine: MFCreateDeviceSource audio failed " +
-                       HrToString(aud_hr));
-            }
-          }
-          CoTaskMemFree(ep_id);
-        }
-        for (UINT32 i = 0; i < count; ++i) devices[i]->Release();
-        CoTaskMemFree(devices);
+            MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_GUID)) &&
+        SUCCEEDED(
+            microphone_id_.empty()
+                ? aud_attrs->SetUINT32(
+                      MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_ROLE,
+                      eMultimedia)
+                : aud_attrs->SetString(
+                      MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_ENDPOINT_ID,
+                      microphone_id_.c_str()))) {
+      HRESULT aud_hr = MFCreateDeviceSource(aud_attrs.Get(), &audio_source);
+      if (FAILED(aud_hr)) {
+        DebugLog("CreateCaptureEngine: MFCreateDeviceSource audio failed " + HrToString(aud_hr));
       }
     }
     if (audio_source) {
       DebugLog("CreateCaptureEngine: audio source acquired successfully");
+    } else if (!microphone_id_.empty()) {
+      video_source->Shutdown();
+      return microphone_unavailable(MF_E_NOT_FOUND);
     } else {
       DebugLog("CreateCaptureEngine: audio source unavailable, continuing without audio");
     }
@@ -478,37 +461,113 @@ HRESULT Camera::FindBaseMediaTypes() {
   uint32_t max_h = MaxPreviewHeightForPreset();
   DebugLog("FindBaseMediaTypes: preset=" + std::to_string(config_.resolution_preset) +
            " max_height=" + std::to_string(max_h) +
-           " target_fps=" + std::to_string(config_.target_fps));
+           " target_fps=" + std::to_string(config_.target_fps) +
+           " requested_fps=" + std::to_string(config_.requested_fps));
   uint32_t pw = 0, ph = 0;
 
-  if (!FindBestMediaType(
+  // The preview stream's formats, for availableCaptureFormats and
+  // activeCaptureFormat, and for CameraDesktopSettings.captureFormat.
+  std::vector<capture_format::Mode> preview_modes;
+  std::vector<ComPtr<IMFMediaType>> preview_types;
+  capture_formats::ListSourceModes(
+      source.Get(),
+      (DWORD)MF_CAPTURE_ENGINE_PREFERRED_SOURCE_STREAM_FOR_VIDEO_PREVIEW,
+      &preview_modes, &preview_types);
+  const std::vector<capture_format::Format> formats =
+      capture_format::GroupModes(preview_modes);
+  {
+    std::lock_guard<std::mutex> lk(formats_mutex_);
+    formats_ = formats;
+    active_format_ = -1;
+    active_fps_ = 0.0;
+  }
+
+  // MediaSettings.fps, when passed, sets the camera's rate within the size the
+  // preset selects (see frame_rate_selection::SelectMode). Not passed (0), the
+  // preview runs at the highest rate of that size, as it always has.
+  const double requested = config_.requested_fps;
+  bool found_record = false;
+  uint32_t rw = 0, rh = 0;
+  float rfps = 0.0f;
+
+  if (has_capture_request_) {
+    // CameraDesktopSettings.captureFormat: exactly the requested format,
+    // instead of the preset's; its rate falls back as for MediaSettings.fps.
+    const capture_format::Request& req = capture_request_;
+    const double rate = req.frame_rate > 0.0 ? req.frame_rate : requested;
+    const int fi = capture_format::RequestedFormat(formats, req, rate);
+    const double fps =
+        fi < 0 ? 0.0 : capture_format::RunRate(formats[fi], rate);
+    const int mi =
+        fi < 0 ? -1 : capture_format::FindMode(preview_modes, formats[fi], fps);
+    const std::string asked =
+        (req.raw.empty() ? (req.encoding.empty() ? std::string("any")
+                                                 : req.encoding)
+                         : req.raw) +
+        " " + std::to_string(req.width) + "x" + std::to_string(req.height);
+    if (mi < 0) {
+      DebugLog("FindBaseMediaTypes: no " + asked + " format among " +
+               std::to_string(formats.size()));
+      init_error_code_ = "capture_format_unavailable";
+      init_error_message_ = "The camera has no " + asked + " capture format";
+      return E_FAIL;
+    }
+    base_preview_media_type_ = preview_types[mi];
+    pw = formats[fi].width;
+    ph = formats[fi].height;
+    {
+      std::lock_guard<std::mutex> lk(formats_mutex_);
+      active_format_ = fi;
+      active_fps_ = fps;
+    }
+    DebugLog("FindBaseMediaTypes: requested " + asked + " at " +
+             std::to_string(rate) + " fps: " + formats[fi].raw + " at " +
+             std::to_string(fps) + " fps");
+
+    // Record the same media type when the record stream offers it, so a
+    // camera with one stream records the format it runs in.
+    std::vector<capture_format::Mode> record_modes;
+    std::vector<ComPtr<IMFMediaType>> record_types;
+    capture_formats::ListSourceModes(
+        source.Get(),
+        (DWORD)MF_CAPTURE_ENGINE_PREFERRED_SOURCE_STREAM_FOR_VIDEO_RECORD,
+        &record_modes, &record_types);
+    const int ri = capture_format::FindMode(record_modes, formats[fi], fps);
+    if (ri >= 0) {
+      base_capture_media_type_ = record_types[ri];
+      rw = record_modes[ri].width;
+      rh = record_modes[ri].height;
+      rfps = static_cast<float>(record_modes[ri].fps);
+      found_record = true;
+    }
+  } else if (!FindBestMediaType(
           (DWORD)MF_CAPTURE_ENGINE_PREFERRED_SOURCE_STREAM_FOR_VIDEO_PREVIEW,
-          source.Get(), &base_preview_media_type_, max_h, &pw, &ph)) {
+          source.Get(), &base_preview_media_type_, max_h, &pw, &ph, nullptr,
+          15.0f, requested)) {
     DebugLog("FindBaseMediaTypes: no suitable preview media type found");
     return E_FAIL;
   }
   preview_width_  = static_cast<int>(pw);
   preview_height_ = static_cast<int>(ph);
+  if (!has_capture_request_) SetActiveFormatFromPreviewType();
 
-  uint32_t rw = 0, rh = 0;
-  float rfps = 0.0f;
   const uint32_t max_record_h = MaxRecordHeightForPreset();
-  const float requested_fps = static_cast<float>(
+  const float encoder_fps = static_cast<float>(
       config_.target_fps > 0 ? config_.target_fps : 30);
 
-  bool found_record = FindBestMediaType(
-      (DWORD)MF_CAPTURE_ENGINE_PREFERRED_SOURCE_STREAM_FOR_VIDEO_RECORD,
-      source.Get(), &base_capture_media_type_, max_record_h, &rw, &rh, &rfps,
-      requested_fps);
-
-  if (!found_record) {
-    // Fallback to a permissive minimum to keep devices with sparse modes usable.
-    DebugLog("FindBaseMediaTypes: first FindBestMediaType (record) failed for fps=" +
-             std::to_string(requested_fps) + ", retrying with min_fps=5.0");
+  // With MediaSettings.fps, record uses the same rule as the preview, so a
+  // camera with one stream records the mode it runs in. Without it, record
+  // keeps its old rule: the biggest size at or above the encoder rate.
+  if (!found_record && requested > 0.0) {
     found_record = FindBestMediaType(
         (DWORD)MF_CAPTURE_ENGINE_PREFERRED_SOURCE_STREAM_FOR_VIDEO_RECORD,
-        source.Get(), &base_capture_media_type_, max_record_h, &rw, &rh, &rfps,
-        5.0f);
+        source.Get(), &base_capture_media_type_, max_record_h, &rw, &rh,
+        &rfps, 15.0f, requested);
+  } else if (!found_record) {
+    found_record = FindBestMediaType(
+        (DWORD)MF_CAPTURE_ENGINE_PREFERRED_SOURCE_STREAM_FOR_VIDEO_RECORD,
+        source.Get(), &base_capture_media_type_, max_record_h, &rw, &rh,
+        &rfps, encoder_fps);
   }
 
   if (!found_record) {
@@ -526,6 +585,23 @@ HRESULT Camera::FindBaseMediaTypes() {
            std::to_string(record_height_) + "@" +
            std::to_string(record_fps_) + "fps");
   return S_OK;
+}
+
+void Camera::SetActiveFormatFromPreviewType() {
+  capture_format::Mode mode;
+  if (!base_preview_media_type_ ||
+      !capture_formats::ModeOfType(base_preview_media_type_.Get(), &mode)) {
+    return;
+  }
+  std::lock_guard<std::mutex> lk(formats_mutex_);
+  active_format_ =
+      capture_format::FindFormat(formats_, mode.width, mode.height, mode.raw);
+  active_fps_ = mode.fps;
+}
+
+std::vector<capture_format::Format> Camera::ListedFormats() {
+  std::lock_guard<std::mutex> lk(formats_mutex_);
+  return formats_;
 }
 
 // ============================================================================
@@ -580,6 +656,11 @@ HRESULT Camera::StartPreviewInternal() {
   preview_stride_ = static_cast<LONG>(preview_width_) * 4;
   preview_type->SetUINT32(MF_MT_DEFAULT_STRIDE,
                           static_cast<UINT32>(preview_stride_));
+  // And the ARGB32 frame size: the native one (YUY2 2, NV12 1.5 bytes a
+  // pixel) does not describe it either.
+  preview_type->SetUINT32(
+      MF_MT_SAMPLE_SIZE,
+      static_cast<UINT32>(preview_stride_) * static_cast<UINT32>(preview_height_));
 
   // Add stream + attach sample callback.
   ComPtr<IMFCaptureEngineOnSampleCallback> sample_cb(
@@ -606,9 +687,26 @@ HRESULT Camera::StartPreviewInternal() {
     HRESULT set_hr = source->SetCurrentDeviceMediaType(
         (DWORD)MF_CAPTURE_ENGINE_PREFERRED_SOURCE_STREAM_FOR_VIDEO_PREVIEW,
         base_preview_media_type_.Get());
+    if (FAILED(set_hr) && has_capture_request_) {
+      // A requested format is exact or fails.
+      DebugLog("StartPreviewInternal: SetCurrentDeviceMediaType failed for "
+               "the requested format " + HrToString(set_hr));
+      init_error_code_ = "capture_format_failed";
+      init_error_message_ =
+          "The camera did not accept the requested capture format (" +
+          HrToString(set_hr) + ")";
+      return set_hr;
+    }
     if (FAILED(set_hr)) {
       DebugLog("StartPreviewInternal: SetCurrentDeviceMediaType failed (non-fatal) " +
                HrToString(set_hr));
+    }
+    // Mirroring happens in the capture source, before the preview and record
+    // sinks, so every output gets the same frames (see mirror_transform.h).
+    HRESULT mirror_hr = AddMirrorEffects(source.Get());
+    if (FAILED(mirror_hr)) {
+      DebugLog("StartPreviewInternal: no mirror effect, frames stay "
+               "unmirrored " + HrToString(mirror_hr));
     }
   }
 
@@ -617,12 +715,82 @@ HRESULT Camera::StartPreviewInternal() {
   return hr;
 }
 
+HRESULT Camera::AddMirrorEffects(IMFCaptureSource* source) {
+  std::vector<ComPtr<MirrorTransform>> effects;
+  HRESULT result = S_OK;
+  DWORD count = 0;
+  HRESULT hr = source->GetDeviceStreamCount(&count);
+  if (FAILED(hr)) result = hr;
+  const bool mirrored = mirrored_.load();
+  for (DWORD i = 0; SUCCEEDED(hr) && i < count; ++i) {
+    MF_CAPTURE_ENGINE_STREAM_CATEGORY category =
+        MF_CAPTURE_ENGINE_STREAM_CATEGORY_UNSUPPORTED;
+    if (FAILED(source->GetDeviceStreamCategory(i, &category))) continue;
+    // Preview and record read the video preview / capture streams; stills
+    // are taken from preview frames, so photo streams are left alone.
+    if (category != MF_CAPTURE_ENGINE_STREAM_CATEGORY_VIDEO_PREVIEW &&
+        category != MF_CAPTURE_ENGINE_STREAM_CATEGORY_VIDEO_CAPTURE) {
+      continue;
+    }
+    ComPtr<IMFMediaType> current;
+    source->GetCurrentDeviceMediaType(i, &current);
+    // No RemoveAllEffects first: a new engine has none, and that call, made
+    // while the device media type is being set, now and then made the engine
+    // drop what was queued after it, so that the preview or a recording
+    // never started.
+    ComPtr<MirrorTransform> effect =
+        Microsoft::WRL::Make<MirrorTransform>(current.Get(), mirrored);
+    if (!effect) {
+      result = E_OUTOFMEMORY;
+      continue;
+    }
+    capture_format::Mode mode;
+    const std::string type_name =
+        current && capture_formats::ModeOfType(current.Get(), &mode)
+            ? mode.raw + " " + std::to_string(mode.width) + "x" +
+                  std::to_string(mode.height)
+            : std::string("unknown type");
+    HRESULT add_hr =
+        source->AddEffect(i, static_cast<IMFTransform*>(effect.Get()));
+    DebugLog("AddMirrorEffects: stream " + std::to_string(i) + " (" +
+             type_name + ", category " + std::to_string(static_cast<int>(category)) +
+             ") AddEffect " + HrToString(add_hr));
+    if (SUCCEEDED(add_hr)) {
+      effects.push_back(effect);
+    } else {
+      result = add_hr;
+    }
+  }
+  std::lock_guard<std::mutex> lk(mirror_mutex_);
+  mirror_effects_tried_ = true;
+  mirror_effects_ = std::move(effects);
+  if (mirror_effects_.empty()) return FAILED(result) ? result : E_FAIL;
+  return S_OK;
+}
+
+bool Camera::SetMirror(bool mirrored) {
+  std::lock_guard<std::mutex> lk(mirror_mutex_);
+  // Before the effects exist, Initialize's value is simply replaced.
+  if (!mirror_effects_tried_) {
+    mirrored_.store(mirrored);
+    return true;
+  }
+  if (mirror_effects_.empty()) return false;
+  mirrored_.store(mirrored);
+  for (auto& effect : mirror_effects_) effect->SetMirrored(mirrored);
+  DebugLog("Camera::SetMirror " + std::string(mirrored ? "on" : "off"));
+  return true;
+}
+
 // ============================================================================
 // Initialize
 // ============================================================================
 
 void Camera::Initialize(
-    std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+    std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result,
+    pixel_utils::StreamFormat stream_format, bool fixed_frame_rate,
+    const capture_format::Request* format_request, bool mirror,
+    const std::wstring& microphone_id) {
   {
     std::lock_guard<std::mutex> lk(state_mutex_);
     if (state_ != CameraState::kCreated) {
@@ -631,6 +799,14 @@ void Camera::Initialize(
     }
     state_ = CameraState::kInitializing;
   }
+  has_capture_request_ = format_request != nullptr;
+  if (format_request) capture_request_ = *format_request;
+  microphone_id_ = config_.enable_audio ? microphone_id : std::wstring();
+  init_error_code_.clear();
+  init_error_message_.clear();
+  stream_format_.store(stream_format);
+  fixed_frame_rate_requested_.store(fixed_frame_rate);
+  mirrored_.store(mirror);
 
   {
     std::lock_guard<std::mutex> lk(pending_mutex_);
@@ -645,7 +821,12 @@ void Camera::Initialize(
 
     HRESULT hr = self->CreateCaptureEngine();
     if (FAILED(hr)) {
-      self->CompleteInit(false, "Failed to create capture engine");
+      if (!self->init_error_code_.empty()) {
+        self->CompleteInit(false, self->init_error_message_, 0, 0,
+                           self->init_error_code_);
+      } else {
+        self->CompleteInit(false, "Failed to create capture engine");
+      }
       CoUninitialize();
       return;
     }
@@ -751,7 +932,11 @@ void Camera::OnEngineEvent(IMFMediaEvent* event) {
 
     HRESULT hr = FindBaseMediaTypes();
     if (FAILED(hr)) {
-      CompleteInit(false, "Failed to enumerate camera media types");
+      if (!init_error_code_.empty()) {
+        CompleteInit(false, init_error_message_, 0, 0, init_error_code_);
+      } else {
+        CompleteInit(false, "Failed to enumerate camera media types");
+      }
       return;
     }
     DebugLog("init-timing: +" + std::to_string(InitElapsedMs()) +
@@ -759,7 +944,11 @@ void Camera::OnEngineEvent(IMFMediaEvent* event) {
 
     hr = StartPreviewInternal();
     if (FAILED(hr)) {
-      CompleteInit(false, "Failed to start camera preview");
+      if (!init_error_code_.empty()) {
+        CompleteInit(false, init_error_message_, 0, 0, init_error_code_);
+      } else {
+        CompleteInit(false, "Failed to start camera preview");
+      }
       return;
     }
 
@@ -914,7 +1103,8 @@ void Camera::OnPreviewSample(IMFSample* sample) {
 
   BYTE* data = packed_frame_.data();
 
-  // Snapshot for photo capture (natural BGRA, mirroring handled in Flutter).
+  // Snapshot for photo capture (BGRA; already mirrored by the capture
+  // source effect when mirroring is on, like the preview).
   {
     std::lock_guard<std::mutex> lk(latest_frame_mutex_);
     latest_frame_.resize(packed_len);
@@ -970,7 +1160,8 @@ void Camera::OnPreviewSample(IMFSample* sample) {
 // ============================================================================
 
 void Camera::CompleteInit(bool success, const std::string& error,
-                          int width, int height) {
+                          int width, int height,
+                          const std::string& error_code) {
   std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> r;
   {
     std::lock_guard<std::mutex> lk(pending_mutex_);
@@ -979,7 +1170,7 @@ void Camera::CompleteInit(bool success, const std::string& error,
   if (!r) return;
 
   if (success) {
-    r->Success(flutter::EncodableValue(flutter::EncodableMap{
+    flutter::EncodableMap map{
         {flutter::EncodableValue("previewWidth"),
          flutter::EncodableValue(static_cast<double>(width))},
         {flutter::EncodableValue("previewHeight"),
@@ -990,14 +1181,28 @@ void Camera::CompleteInit(bool success, const std::string& error,
          flutter::EncodableValue(record_height_)},
         {flutter::EncodableValue("recordFps"),
          flutter::EncodableValue(record_fps_)},
-    }));
+        {flutter::EncodableValue("frameRateFixed"),
+         flutter::EncodableValue(frame_rate_held_.load())},
+    };
+    {
+      // The format the camera captures in (activeCaptureFormat), whether
+      // the preset or CameraDesktopSettings.captureFormat selected it.
+      std::lock_guard<std::mutex> lk(formats_mutex_);
+      if (active_format_ >= 0 &&
+          active_format_ < static_cast<int>(formats_.size())) {
+        map[flutter::EncodableValue("captureFormat")] =
+            flutter::EncodableValue(capture_formats::FormatToMap(
+                formats_[static_cast<size_t>(active_format_)], active_fps_));
+      }
+    }
+    r->Success(flutter::EncodableValue(map));
   } else {
     {
       std::lock_guard<std::mutex> lk(state_mutex_);
       if (state_ == CameraState::kInitializing)
         state_ = CameraState::kCreated;
     }
-    r->Error("initialization_failed", error);
+    r->Error(error_code, error);
   }
 }
 
@@ -1059,9 +1264,8 @@ void Camera::TakePicture(
     std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
         async_result(raw_result);
 
-    // Keep saved stills mirror-consistent with the preview UI.
-    pixel_utils::FlipHorizontal(frame_copy.data(), width, height);
-
+    // The frame is a preview frame, so it is mirrored exactly when the
+    // preview is (the capture source effect did it).
     std::wstring path = PhotoHandler::GeneratePath(camera_id);
     DebugLog("TakePicture: writing to " + WstrToUtf8(path));
     std::string  write_error;
@@ -1112,6 +1316,13 @@ void Camera::StartVideoRecording(
     return;
   }
 
+  // Unplugged since initialize: fail instead of recording without sound.
+  if (!microphone_id_.empty() && !microphones::IsAvailable(microphone_id_)) {
+    result->Error("microphone_unavailable",
+                  "The microphone " + WstrToUtf8(microphone_id_) + " is gone");
+    return;
+  }
+
   // Generate temp path.
   WCHAR temp_dir[MAX_PATH];
   GetTempPathW(MAX_PATH, temp_dir);
@@ -1135,7 +1346,7 @@ void Camera::StartVideoRecording(
   HRESULT hr = record_handler_->InitRecordSink(
       capture_engine_.Get(), base_capture_media_type_.Get(),
       current_record_path_, config_.enable_audio, effective_fps,
-      active_record_bitrate_, config_.audio_bitrate);
+      active_record_bitrate_, config_.audio_bitrate, !microphone_id_.empty());
   if (FAILED(hr)) {
     record_handler_.reset();
     result->Error("recording_failed",
@@ -1248,12 +1459,18 @@ void Camera::UnregisterImageStreamCallback() {
 }
 
 void Camera::PostImageStreamFrame(const uint8_t* data, int width, int height) {
-  const size_t frame_size = static_cast<size_t>(width) * height * 4;
+  const size_t bgra_size = static_cast<size_t>(width) * height * 4;
+  const pixel_utils::StreamFormat stream_format = stream_format_.load();
+  const bool nv12 = pixel_utils::IsNv12(stream_format);
   void (*cb)(int32_t) = nullptr;
 
   {
     std::lock_guard<std::mutex> lk(image_stream_ffi_mutex_);
     if (image_stream_callback_) {
+      // NV12 (ImageFormatGroup.yuv420): a Y plane of width bytes per row,
+      // then interleaved CbCr at half resolution, rounded up for odd sizes.
+      const size_t frame_size =
+          nv12 ? pixel_utils::Nv12FrameSize(width, height) : bgra_size;
       const size_t total_size = offsetof(ImageStreamBuffer, pixels) + frame_size;
       if (image_stream_buffer_size_ < total_size) {
         free(image_stream_buffer_);
@@ -1268,11 +1485,24 @@ void Camera::PostImageStreamFrame(const uint8_t* data, int width, int height) {
       // must be visible before ready=1.
       buf->ready    = 0;
       std::atomic_thread_fence(std::memory_order_release);
-      std::memcpy(buf->pixels, data, frame_size);
+      if (nv12) {
+        const int y_stride = pixel_utils::Nv12LumaStride(width);
+        const int uv_stride = pixel_utils::Nv12ChromaStride(width);
+        pixel_utils::ConvertBgraToNv12(
+            buf->pixels, y_stride,
+            buf->pixels + static_cast<size_t>(y_stride) * height, uv_stride,
+            data, width * 4, width, height,
+            stream_format == pixel_utils::StreamFormat::kNv12FullRange);
+        buf->bytes_per_row        = y_stride;
+        buf->plane1_bytes_per_row = uv_stride;
+      } else {
+        std::memcpy(buf->pixels, data, bgra_size);
+        buf->bytes_per_row        = width * 4;
+        buf->plane1_bytes_per_row = 0;
+      }
       buf->width        = width;
       buf->height       = height;
-      buf->bytes_per_row = width * 4;
-      buf->format       = 0;  // BGRA
+      buf->format       = pixel_utils::FfiFormatCode(stream_format);
       buf->sequence     = ++image_stream_sequence_;
       std::atomic_thread_fence(std::memory_order_release);
       buf->ready        = 1;
@@ -1283,14 +1513,62 @@ void Camera::PostImageStreamFrame(const uint8_t* data, int width, int height) {
   if (cb) {
     cb(camera_id_);
   } else {
+    // The capture thread only copies; ImageStreamLoop converts to NV12.
     std::lock_guard<std::mutex> lk(image_stream_mutex_);
-    image_stream_slot_.data.assign(data, data + frame_size);
+    image_stream_slot_.data.assign(data, data + bgra_size);
     image_stream_slot_.width  = width;
     image_stream_slot_.height = height;
+    image_stream_slot_.format = stream_format;
     image_stream_slot_.dirty  = true;
     image_stream_cv_.notify_one();
   }
 }
+
+namespace {
+
+// The MethodChannel arguments of one fallback frame: `bytes` for BGRA, or
+// `formatCode` and two `planes` for NV12, as macOS sends them.
+flutter::EncodableMap ImageStreamFrameArgs(int camera_id, int width,
+                                           int height,
+                                           pixel_utils::StreamFormat format,
+                                           std::vector<uint8_t> bgra) {
+  using flutter::EncodableValue;
+  flutter::EncodableMap args{
+      {EncodableValue("cameraId"), EncodableValue(camera_id)},
+      {EncodableValue("width"), EncodableValue(width)},
+      {EncodableValue("height"), EncodableValue(height)},
+  };
+  if (!pixel_utils::IsNv12(format)) {
+    args[EncodableValue("bytes")] = EncodableValue(std::move(bgra));
+    return args;
+  }
+  const int y_stride = pixel_utils::Nv12LumaStride(width);
+  const int uv_stride = pixel_utils::Nv12ChromaStride(width);
+  const int uv_height = pixel_utils::Nv12ChromaHeight(height);
+  std::vector<uint8_t> y(static_cast<size_t>(y_stride) * height);
+  std::vector<uint8_t> uv(static_cast<size_t>(uv_stride) * uv_height);
+  pixel_utils::ConvertBgraToNv12(
+      y.data(), y_stride, uv.data(), uv_stride, bgra.data(), width * 4, width,
+      height, format == pixel_utils::StreamFormat::kNv12FullRange);
+  auto plane = [](std::vector<uint8_t> bytes, int bytes_per_row, int w,
+                  int h) {
+    return EncodableValue(flutter::EncodableMap{
+        {EncodableValue("bytes"), EncodableValue(std::move(bytes))},
+        {EncodableValue("bytesPerRow"), EncodableValue(bytes_per_row)},
+        {EncodableValue("width"), EncodableValue(w)},
+        {EncodableValue("height"), EncodableValue(h)},
+    });
+  };
+  args[EncodableValue("formatCode")] =
+      EncodableValue(pixel_utils::Nv12FormatCode(format));
+  args[EncodableValue("planes")] = EncodableValue(flutter::EncodableList{
+      plane(std::move(y), y_stride, width, height),
+      plane(std::move(uv), uv_stride, (width + 1) / 2, uv_height),
+  });
+  return args;
+}
+
+}  // namespace
 
 void Camera::ImageStreamLoop() {
   CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -1316,21 +1594,17 @@ void Camera::ImageStreamLoop() {
     if (in_flight->load() >= kMaxInFlightFrames) continue;
     in_flight->fetch_add(1);
 
+    // Converted here, off the capture thread, like the BGRA copy before.
+    auto args = std::make_shared<flutter::EncodableMap>(ImageStreamFrameArgs(
+        camera_id, local.width, local.height, local.format,
+        std::move(local.data)));
+
     platform_task_poster_(
-        [channel, camera_id, in_flight, local = std::move(local)]() mutable {
+        [channel, in_flight, args]() mutable {
           in_flight->fetch_sub(1);
           channel->InvokeMethod(
               "imageStreamFrame",
-              std::make_unique<flutter::EncodableValue>(flutter::EncodableMap{
-                  {flutter::EncodableValue("cameraId"),
-                   flutter::EncodableValue(camera_id)},
-                  {flutter::EncodableValue("width"),
-                   flutter::EncodableValue(local.width)},
-                  {flutter::EncodableValue("height"),
-                   flutter::EncodableValue(local.height)},
-                  {flutter::EncodableValue("bytes"),
-                   flutter::EncodableValue(local.data)},
-              }));
+              std::make_unique<flutter::EncodableValue>(std::move(*args)));
         }, "imageStreamFrame");
   }
 
@@ -1405,6 +1679,42 @@ void Camera::DisposeAsync(std::function<void()> on_done) {
   dispose_thread_ = std::thread([self]() { self->DisposeInternal(); });
 }
 
+void Camera::HoldFrameRate(IMFMediaSource* source) {
+  // A retried Initialize: set back what an earlier attempt changed first, so
+  // its original value isn't lost.
+  ReleaseFrameRate();
+  if (!fixed_frame_rate_requested_.load()) return;
+  std::lock_guard<std::mutex> lk(frame_rate_mutex_);
+  auto_exposure_priority_ = OpenAutoExposurePriority(source);
+  if (!auto_exposure_priority_) {
+    DebugLog("HoldFrameRate: fixedFrameRate not held (no IKsControl)");
+    return;
+  }
+  frame_rate_hold_ = frame_rate_hold::Hold(*auto_exposure_priority_);
+  frame_rate_held_.store(frame_rate_hold_.held);
+  DebugLog(std::string("HoldFrameRate: fixedFrameRate ") +
+           (frame_rate_hold_.held ? "held" : "not held") +
+           " (auto exposure priority " +
+           (frame_rate_hold_.changed  ? "set to 0"
+            : frame_rate_hold_.held   ? "already 0"
+                                      : "not available") +
+           ")");
+}
+
+void Camera::ReleaseFrameRate() {
+  std::lock_guard<std::mutex> lk(frame_rate_mutex_);
+  frame_rate_held_.store(false);
+  if (auto_exposure_priority_ && frame_rate_hold_.changed) {
+    const bool restored =
+        frame_rate_hold::Release(*auto_exposure_priority_, frame_rate_hold_);
+    DebugLog(std::string("ReleaseFrameRate: auto exposure priority ") +
+             (restored ? "set back to " : "could not be set back to ") +
+             std::to_string(frame_rate_hold_.original));
+  }
+  frame_rate_hold_ = frame_rate_hold::HoldResult();
+  auto_exposure_priority_.reset();
+}
+
 void Camera::DisposeInternal() {
   CoInitializeEx(nullptr, COINIT_MULTITHREADED);
   DebugLog("Camera::DisposeInternal begin");
@@ -1436,10 +1746,17 @@ void Camera::DisposeInternal() {
     if (FAILED(stop_prev_hr)) {
       DebugLog("DisposeInternal: StopPreview failed " + HrToString(stop_prev_hr));
     }
+    // While the engine still holds the source open.
+    ReleaseFrameRate();
     capture_engine_.Reset();
   }
+  ReleaseFrameRate();
 
   preview_sink_.Reset();
+  {
+    std::lock_guard<std::mutex> lk(mirror_mutex_);
+    mirror_effects_.clear();
+  }
   base_preview_media_type_.Reset();
   base_capture_media_type_.Reset();
   dxgi_device_manager_.Reset();

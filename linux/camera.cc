@@ -1,11 +1,20 @@
 #include "camera.h"
+#include "capture_formats.h"
 #include "photo_handler.h"
 #include "pixel_utils.h"
 
 #include <gio/gio.h>
 #include <gst/video/video.h>
 
+#include <fcntl.h>
+#include <linux/videodev2.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+#include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -15,6 +24,51 @@ static const guint kInitTimeoutMs = 8000;
 // delivered. Beyond it frames are dropped, so a stalled main thread cannot
 // accumulate unbounded frame copies.
 static const int kMaxInFlightStreamFrames = 2;
+
+namespace {
+
+int Ioctl(int fd, unsigned long request, void* arg) {
+  int r;
+  do {
+    r = ioctl(fd, request, arg);
+  } while (r == -1 && errno == EINTR);
+  return r;
+}
+
+// V4L2_CID_EXPOSURE_AUTO_PRIORITY on an open V4L2 device node.
+class V4l2AutoExposurePriority : public frame_rate_hold::AutoExposurePriority {
+ public:
+  explicit V4l2AutoExposurePriority(int fd) : fd_(fd) {}
+
+  bool Get(int32_t* value) override {
+    struct v4l2_queryctrl query;
+    memset(&query, 0, sizeof(query));
+    query.id = V4L2_CID_EXPOSURE_AUTO_PRIORITY;
+    if (Ioctl(fd_, VIDIOC_QUERYCTRL, &query) != 0) return false;
+    if (query.flags & (V4L2_CTRL_FLAG_DISABLED | V4L2_CTRL_FLAG_READ_ONLY)) {
+      return false;
+    }
+    struct v4l2_control control;
+    memset(&control, 0, sizeof(control));
+    control.id = V4L2_CID_EXPOSURE_AUTO_PRIORITY;
+    if (Ioctl(fd_, VIDIOC_G_CTRL, &control) != 0) return false;
+    *value = control.value;
+    return true;
+  }
+
+  bool Set(int32_t value) override {
+    struct v4l2_control control;
+    memset(&control, 0, sizeof(control));
+    control.id = V4L2_CID_EXPOSURE_AUTO_PRIORITY;
+    control.value = value;
+    return Ioctl(fd_, VIDIOC_S_CTRL, &control) == 0;
+  }
+
+ private:
+  int fd_;
+};
+
+}  // namespace
 
 Camera::Camera(int camera_id,
                FlTextureRegistrar* texture_registrar,
@@ -60,6 +114,18 @@ int64_t Camera::RegisterTexture() {
   return texture_id_;
 }
 
+std::string Camera::RequestedMicrophoneId(FlMethodCall* method_call) const {
+  FlValue* args = fl_method_call_get_args(method_call);
+  if (!config_.enable_audio || args == nullptr ||
+      fl_value_get_type(args) != FL_VALUE_TYPE_MAP) {
+    return "";
+  }
+  FlValue* id = fl_value_lookup_string(args, "microphoneId");
+  return id != nullptr && fl_value_get_type(id) == FL_VALUE_TYPE_STRING
+             ? fl_value_get_string(id)
+             : "";
+}
+
 void Camera::Initialize(FlMethodCall* method_call) {
   if (state_.load() != CameraState::kCreated) {
     g_info("[camera_desktop] Camera %d: Initialize called in unexpected state %d",
@@ -71,6 +137,114 @@ void Camera::Initialize(FlMethodCall* method_call) {
     return;
   }
 
+  // The image stream format is fixed for the camera's lifetime, like the
+  // macOS capture session's pixel format.
+  {
+    FlValue* args = fl_method_call_get_args(method_call);
+    const char* group = nullptr;
+    const char* range = nullptr;
+    if (args != nullptr && fl_value_get_type(args) == FL_VALUE_TYPE_MAP) {
+      FlValue* v = fl_value_lookup_string(args, "imageFormatGroup");
+      if (v != nullptr && fl_value_get_type(v) == FL_VALUE_TYPE_STRING) {
+        group = fl_value_get_string(v);
+      }
+      v = fl_value_lookup_string(args, "yuv420Range");
+      if (v != nullptr && fl_value_get_type(v) == FL_VALUE_TYPE_STRING) {
+        range = fl_value_get_string(v);
+      }
+    }
+    stream_format_.store(pixel_utils::SelectStreamFormat(group, range));
+
+    frame_rate_fixed_requested_ = false;
+    if (args != nullptr && fl_value_get_type(args) == FL_VALUE_TYPE_MAP) {
+      FlValue* v = fl_value_lookup_string(args, "fixedFrameRate");
+      frame_rate_fixed_requested_ =
+          v != nullptr && fl_value_get_type(v) == FL_VALUE_TYPE_BOOL &&
+          fl_value_get_bool(v);
+    }
+
+    // CameraDesktopSettings.mirror (Dart sends it only when false).
+    mirrored_.store(true);
+    if (args != nullptr && fl_value_get_type(args) == FL_VALUE_TYPE_MAP) {
+      FlValue* v = fl_value_lookup_string(args, "mirror");
+      if (v != nullptr && fl_value_get_type(v) == FL_VALUE_TYPE_BOOL) {
+        mirrored_.store(fl_value_get_bool(v));
+      }
+    }
+
+    microphone_id_ = RequestedMicrophoneId(method_call);
+
+    // CameraDesktopSettings.captureFormat: exactly this format, or fail.
+    has_capture_request_ = false;
+    capture_request_ = capture_format::Request();
+    FlValue* format = nullptr;
+    if (args != nullptr && fl_value_get_type(args) == FL_VALUE_TYPE_MAP) {
+      format = fl_value_lookup_string(args, "captureFormat");
+      if (format != nullptr && fl_value_get_type(format) == FL_VALUE_TYPE_NULL) {
+        format = nullptr;
+      }
+    }
+    const char* format_error_code = nullptr;
+    std::string format_error;
+    if (format != nullptr &&
+        !capture_formats::ParseRequest(format, &capture_request_)) {
+      format_error_code = "invalid_args";
+      format_error = "captureFormat needs a width and height";
+    } else if (format != nullptr &&
+               config_.backend != CameraBackend::kV4L2) {
+      format_error_code = "capture_format_unsupported";
+      format_error = "A PipeWire camera can't select a capture format";
+    }
+    has_capture_request_ = format != nullptr && format_error_code == nullptr;
+
+    formats_.clear();
+    if (config_.backend == CameraBackend::kV4L2) {
+      capture_formats::ListDeviceFormats(config_.device_path, &formats_);
+    }
+    requested_format_ = -1;
+    run_width_ = config_.target_width;
+    run_height_ = config_.target_height;
+    run_fps_ = config_.target_fps;
+    if (has_capture_request_) {
+      const capture_format::Request& req = capture_request_;
+      const double rate =
+          req.frame_rate > 0.0 ? req.frame_rate : config_.requested_fps;
+      requested_format_ = capture_format::RequestedFormat(formats_, req, rate);
+      if (requested_format_ < 0) {
+        format_error_code = "capture_format_unavailable";
+        format_error = "The camera has no " +
+                       (req.raw.empty()
+                            ? (req.encoding.empty() ? std::string("any")
+                                                    : req.encoding)
+                            : req.raw) +
+                       " " + std::to_string(req.width) + "x" +
+                       std::to_string(req.height) + " capture format";
+      } else {
+        const capture_format::Format& f =
+            formats_[static_cast<size_t>(requested_format_)];
+        run_width_ = static_cast<int>(f.width);
+        run_height_ = static_cast<int>(f.height);
+        const double fps = capture_format::RunRate(f, rate);
+        // A format that lists no rate runs at the rate the camera picks;
+        // the pipeline then keeps the preset's target rate.
+        if (fps > 0.0) run_fps_ = fps;
+        g_info("[camera_desktop] Camera %d: requested %s %ux%u at %.2f fps: "
+               "%s at %.2f fps",
+               camera_id_,
+               req.raw.empty() ? req.encoding.c_str() : req.raw.c_str(),
+               req.width, req.height, rate, f.raw.c_str(), fps);
+      }
+    }
+    if (format_error_code != nullptr) {
+      g_info("[camera_desktop] Camera %d: %s", camera_id_,
+             format_error.c_str());
+      g_autoptr(FlValue) details = fl_value_new_null();
+      fl_method_call_respond_error(method_call, format_error_code,
+                                   format_error.c_str(), details, nullptr);
+      return;
+    }
+  }
+
   state_.store(CameraState::kInitializing);
   pending_init_call_ = FL_METHOD_CALL(g_object_ref(method_call));
   first_frame_received_.store(false);
@@ -80,12 +254,17 @@ void Camera::Initialize(FlMethodCall* method_call) {
          config_.backend == CameraBackend::kPipeWire ? "PipeWire" : "V4L2",
          config_.target_width, config_.target_height, config_.target_fps);
 
+  // Before the pipeline starts, so the camera streams at the held rate from
+  // its first frame.
+  HoldFrameRate();
+
   GError* error = nullptr;
   if (!BuildPipeline(&error)) {
     g_info("[camera_desktop] Camera %d: BuildPipeline failed: %s", camera_id_,
            error ? error->message : "unknown error");
     RespondToPendingInit(false, error->message);
     g_error_free(error);
+    ReleaseFrameRate();
     state_.store(CameraState::kCreated);
     return;
   }
@@ -100,6 +279,7 @@ void Camera::Initialize(FlMethodCall* method_call) {
     gst_object_unref(pipeline_);
     pipeline_ = nullptr;
     appsink_ = nullptr;
+    ReleaseFrameRate();
     state_.store(CameraState::kCreated);
     return;
   }
@@ -118,21 +298,21 @@ bool Camera::BuildPipeline(GError** error) {
   // videoscale/videorate let v4l2src negotiate a native mode (e.g. MJPEG or a
   // lower YUYV resolution) instead of failing not-negotiated when the device
   // cannot output the target size/fps in uncompressed YUV (common on USB cams).
-  const int w = config_.target_width;
-  const int h = config_.target_height;
-  const int fps = config_.target_fps;
+  const int w = run_width_;
+  const int h = run_height_;
+  const std::string rate = capture_formats::RateFraction(run_fps_);
 
   gchar preview_tail[512];
   g_snprintf(
       preview_tail, sizeof(preview_tail),
       "! videoflip name=flip method=horizontal-flip "
       "! videoscale ! videorate "
-      "! video/x-raw,format=RGBA,width=%d,height=%d,framerate=%d/1 "
+      "! video/x-raw,format=RGBA,width=%d,height=%d,framerate=%s "
       "! tee name=t "
       "t. ! queue name=preview_queue ! "
       "appsink name=sink emit-signals=true max-buffers=2 drop=true "
       "sync=false",
-      w, h, fps);
+      w, h, rate.c_str());
 
   gchar* pipeline_str = nullptr;
 
@@ -144,6 +324,18 @@ bool Camera::BuildPipeline(GError** error) {
         "! videoconvert "
         "%s",
         config_.pw_fd, pw_node_id.c_str(), preview_tail);
+  } else if (has_capture_request_) {
+    // CameraDesktopSettings.captureFormat: v4l2src captures exactly the
+    // requested format at the chosen rate, so frames arrive at its size.
+    bool jpeg = false;
+    const std::string caps = capture_formats::SourceCaps(
+        formats_[static_cast<size_t>(requested_format_)], run_fps_, &jpeg);
+    pipeline_str = g_strdup_printf("v4l2src name=src device=%s "
+                                   "! %s %s"
+                                   "! videoconvert "
+                                   "%s",
+                                   config_.device_path.c_str(), caps.c_str(),
+                                   jpeg ? "! jpegdec name=mjpeg_dec " : "", preview_tail);
   } else {
     // V4L2: prefer MJPEG at the target size when the device actually supports
     // it (native 720p/1080p on many USB cameras, and the only way some can
@@ -159,13 +351,13 @@ bool Camera::BuildPipeline(GError** error) {
     // and adapts it to the target via videoscale/videorate.
     if (DeviceEnumerator::SupportsMjpeg(config_.device_path, w, h)) {
       pipeline_str = g_strdup_printf(
-          "v4l2src device=%s "
-          "! capsfilter name=mjpeg_caps caps=image/jpeg,width=%d,height=%d "
-          "! jpegdec ! videoconvert "
+          "v4l2src name=src device=%s "
+          "! image/jpeg,width=%d,height=%d "
+          "! jpegdec name=mjpeg_dec ! videoconvert "
           "%s",
           config_.device_path.c_str(), w, h, preview_tail);
     } else {
-      pipeline_str = g_strdup_printf("v4l2src device=%s "
+      pipeline_str = g_strdup_printf("v4l2src name=src device=%s "
                                      "! videoconvert "
                                      "%s",
                                      config_.device_path.c_str(), preview_tail);
@@ -185,13 +377,14 @@ bool Camera::BuildPipeline(GError** error) {
   // Drop damaged MJPEG frames before they reach jpegdec. UVC webcams on a busy
   // USB 2.0 bus occasionally deliver frames with lost data; jpegdec decodes
   // them into shifted, colour-fringed rows (random distorted preview frames).
-  if (GstElement* mjpeg_caps = gst_bin_get_by_name(GST_BIN(pipeline_), "mjpeg_caps")) {
-    if (GstPad* pad = gst_element_get_static_pad(mjpeg_caps, "src")) {
+  if (GstElement* mjpeg_dec =
+          gst_bin_get_by_name(GST_BIN(pipeline_), "mjpeg_dec")) {
+    if (GstPad* pad = gst_element_get_static_pad(mjpeg_dec, "sink")) {
       gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER, Camera::OnMjpegBuffer,
                         this, nullptr);
       gst_object_unref(pad);
     }
-    gst_object_unref(mjpeg_caps);
+    gst_object_unref(mjpeg_dec);
   }
 
   // Get the tee element (needed for recording branch attachment).
@@ -212,6 +405,9 @@ bool Camera::BuildPipeline(GError** error) {
   videoflip_ = gst_bin_get_by_name(GST_BIN(pipeline_), "flip");
   if (videoflip_) {
     gst_object_unref(videoflip_);  // Pipeline holds the ref.
+    // Set before the pipeline leaves NULL, so the first frame already has
+    // the requested orientation (CameraDesktopSettings.mirror).
+    g_object_set(videoflip_, "method", mirrored_.load() ? 4 : 0, nullptr);
   } else {
     g_info("[camera_desktop] Camera %d: videoflip element not found in pipeline"
            " (mirror toggling will be unavailable)", camera_id_);
@@ -246,7 +442,74 @@ bool Camera::BuildPipeline(GError** error) {
   return true;
 }
 
-void Camera::RespondToPendingInit(bool success, const char* error_message) {
+void Camera::HoldFrameRate() {
+  // A retried Initialize: set back what an earlier attempt changed first, so
+  // its original value isn't lost.
+  ReleaseFrameRate();
+  if (!frame_rate_fixed_requested_) return;
+  if (config_.backend != CameraBackend::kV4L2) {
+    g_info("[camera_desktop] Camera %d: fixedFrameRate not held (PipeWire "
+           "camera, no V4L2 controls)",
+           camera_id_);
+    return;
+  }
+  int fd = open(config_.device_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+  if (fd < 0) {
+    g_info("[camera_desktop] Camera %d: fixedFrameRate not held (can't open "
+           "%s: %s)",
+           camera_id_, config_.device_path.c_str(), strerror(errno));
+    return;
+  }
+  V4l2AutoExposurePriority control(fd);
+  frame_rate_hold_ = frame_rate_hold::Hold(control);
+  close(fd);
+  g_info("[camera_desktop] Camera %d: fixedFrameRate %s (auto exposure "
+         "priority %s)",
+         camera_id_, frame_rate_hold_.held ? "held" : "not held",
+         frame_rate_hold_.changed ? "set to 0"
+         : frame_rate_hold_.held  ? "already 0"
+                                  : "not available");
+}
+
+void Camera::ReleaseFrameRate() {
+  frame_rate_hold::HoldResult hold = frame_rate_hold_;
+  frame_rate_hold_ = frame_rate_hold::HoldResult();
+  if (!hold.changed) return;
+  int fd = open(config_.device_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+  bool restored = false;
+  if (fd >= 0) {
+    V4l2AutoExposurePriority control(fd);
+    restored = frame_rate_hold::Release(control, hold);
+    close(fd);
+  }
+  g_info("[camera_desktop] Camera %d: auto exposure priority %s %d",
+         camera_id_, restored ? "set back to" : "could not be set back to",
+         hold.original);
+}
+
+FlValue* Camera::ActiveCaptureFormat() {
+  if (!pipeline_ || formats_.empty()) return nullptr;
+  GstElement* src = gst_bin_get_by_name(GST_BIN(pipeline_), "src");
+  if (!src) return nullptr;
+  GstPad* pad = gst_element_get_static_pad(src, "src");
+  GstCaps* caps = pad ? gst_pad_get_current_caps(pad) : nullptr;
+  double fps = 0.0;
+  int index = capture_formats::FormatOfCaps(caps, formats_, &fps);
+  if (caps) gst_caps_unref(caps);
+  if (pad) gst_object_unref(pad);
+  gst_object_unref(src);
+  if (index < 0 && requested_format_ >= 0) {
+    // The requested format is what the source caps pinned.
+    index = requested_format_;
+    fps = run_fps_;
+  }
+  if (index < 0) return nullptr;
+  return capture_formats::FormatToValue(formats_[static_cast<size_t>(index)],
+                                        fps);
+}
+
+void Camera::RespondToPendingInit(bool success, const char* error_message,
+                                  const char* error_code) {
   if (!pending_init_call_) return;
 
   // Cancel the timeout.
@@ -261,10 +524,16 @@ void Camera::RespondToPendingInit(bool success, const char* error_message) {
                              fl_value_new_float((double)actual_width_.load()));
     fl_value_set_string_take(result, "previewHeight",
                              fl_value_new_float((double)actual_height_.load()));
+    fl_value_set_string_take(result, "frameRateFixed",
+                             fl_value_new_bool(frame_rate_hold_.held));
+    // The format the camera captures in (activeCaptureFormat), whether the
+    // preset or CameraDesktopSettings.captureFormat selected it.
+    FlValue* active = ActiveCaptureFormat();
+    if (active) fl_value_set_string_take(result, "captureFormat", active);
     fl_method_call_respond_success(pending_init_call_, result, nullptr);
   } else {
     g_autoptr(FlValue) details = fl_value_new_null();
-    fl_method_call_respond_error(pending_init_call_, "initialization_failed",
+    fl_method_call_respond_error(pending_init_call_, error_code,
                                  error_message ? error_message : "Unknown error",
                                  details, nullptr);
   }
@@ -385,9 +654,21 @@ GstFlowReturn Camera::OnNewSample(GstAppSink* sink, gpointer user_data) {
     // This prevents a TOCTOU race where the pointer is nulled between the
     // check and the call.
     ImageStreamCallback cb = self->image_stream_callback_.load();
+    const pixel_utils::StreamFormat stream_format =
+        self->stream_format_.load();
+    const bool nv12 = pixel_utils::IsNv12(stream_format);
+    const bool full_range =
+        stream_format == pixel_utils::StreamFormat::kNv12FullRange;
+    // NV12 (ImageFormatGroup.yuv420): a Y plane of width bytes per row, then
+    // interleaved CbCr at half resolution, rounded up for odd sizes. The
+    // frame is already mirrored like the preview, as on macOS.
+    const int y_stride = pixel_utils::Nv12LumaStride(width);
+    const int uv_stride = pixel_utils::Nv12ChromaStride(width);
+    const size_t y_size = (size_t)y_stride * height;
     if (cb) {
       // FFI path: write to shared buffer, notify Dart directly.
-      size_t frame_size = (size_t)width * height * 4;
+      size_t frame_size = nv12 ? pixel_utils::Nv12FrameSize(width, height)
+                               : (size_t)width * height * 4;
       size_t total_size = offsetof(Camera::ImageStreamBuffer, pixels) + frame_size;
 
       if (self->image_stream_buffer_size_ < total_size) {
@@ -403,12 +684,23 @@ GstFlowReturn Camera::OnNewSample(GstAppSink* sink, gpointer user_data) {
       buf->ready = 0;
       std::atomic_thread_fence(std::memory_order_release);
 
-      pixel_utils::CopyRgbaToBgra(buf->pixels, map.data, width, height, stride);
+      if (nv12) {
+        pixel_utils::ConvertRgbaToNv12(buf->pixels, y_stride,
+                                       buf->pixels + y_size, uv_stride,
+                                       map.data, stride, width, height,
+                                       full_range);
+        buf->bytes_per_row = y_stride;
+        buf->plane1_bytes_per_row = uv_stride;
+      } else {
+        pixel_utils::CopyRgbaToBgra(buf->pixels, map.data, width, height,
+                                    stride);
+        buf->bytes_per_row = width * 4;
+        buf->plane1_bytes_per_row = 0;
+      }
 
       buf->width = width;
       buf->height = height;
-      buf->bytes_per_row = width * 4;
-      buf->format = 0;  // BGRA
+      buf->format = pixel_utils::FfiFormatCode(stream_format);
       buf->sequence = ++self->image_stream_sequence_;
 
       // C-5: release fence, guarantees all pixel and metadata writes above
@@ -420,9 +712,18 @@ GstFlowReturn Camera::OnNewSample(GstAppSink* sink, gpointer user_data) {
     } else if (self->image_stream_in_flight_->load() <
                kMaxInFlightStreamFrames) {
       // Legacy MethodChannel fallback path.
-      size_t frame_size = (size_t)width * height * 4;
+      size_t frame_size = nv12 ? pixel_utils::Nv12FrameSize(width, height)
+                               : (size_t)width * height * 4;
       uint8_t* frame_copy = (uint8_t*)g_malloc(frame_size);
-      pixel_utils::CopyRgbaToBgra(frame_copy, map.data, width, height, stride);
+      if (nv12) {
+        pixel_utils::ConvertRgbaToNv12(frame_copy, y_stride,
+                                       frame_copy + y_size, uv_stride,
+                                       map.data, stride, width, height,
+                                       full_range);
+      } else {
+        pixel_utils::CopyRgbaToBgra(frame_copy, map.data, width, height,
+                                    stride);
+      }
 
       struct ImageStreamData {
         std::shared_ptr<std::atomic<int>> in_flight;
@@ -432,6 +733,11 @@ GstFlowReturn Camera::OnNewSample(GstAppSink* sink, gpointer user_data) {
         int width;
         int height;
         size_t size;
+        // NV12 only: the planes macOS sends (formatCode + planes).
+        int64_t nv12_format_code;
+        int y_stride;
+        int uv_stride;
+        size_t y_size;
       };
 
       self->image_stream_in_flight_->fetch_add(1);
@@ -443,6 +749,11 @@ GstFlowReturn Camera::OnNewSample(GstAppSink* sink, gpointer user_data) {
       stream_data->width = width;
       stream_data->height = height;
       stream_data->size = frame_size;
+      stream_data->nv12_format_code =
+          nv12 ? pixel_utils::Nv12FormatCode(stream_format) : 0;
+      stream_data->y_stride = y_stride;
+      stream_data->uv_stride = uv_stride;
+      stream_data->y_size = y_size;
 
       g_idle_add(
           [](gpointer user_data) -> gboolean {
@@ -456,9 +767,38 @@ GstFlowReturn Camera::OnNewSample(GstAppSink* sink, gpointer user_data) {
                                      fl_value_new_int(data->width));
             fl_value_set_string_take(args, "height",
                                      fl_value_new_int(data->height));
-            fl_value_set_string_take(
-                args, "bytes",
-                fl_value_new_uint8_list(data->pixels, data->size));
+            if (data->nv12_format_code != 0) {
+              auto plane = [](const uint8_t* bytes, size_t size,
+                              int bytes_per_row, int width, int height) {
+                FlValue* p = fl_value_new_map();
+                fl_value_set_string_take(p, "bytes",
+                                         fl_value_new_uint8_list(bytes, size));
+                fl_value_set_string_take(p, "bytesPerRow",
+                                         fl_value_new_int(bytes_per_row));
+                fl_value_set_string_take(p, "width", fl_value_new_int(width));
+                fl_value_set_string_take(p, "height",
+                                         fl_value_new_int(height));
+                return p;
+              };
+              FlValue* planes = fl_value_new_list();
+              fl_value_append_take(
+                  planes, plane(data->pixels, data->y_size, data->y_stride,
+                                data->width, data->height));
+              fl_value_append_take(
+                  planes,
+                  plane(data->pixels + data->y_size,
+                        data->size - data->y_size, data->uv_stride,
+                        (data->width + 1) / 2,
+                        pixel_utils::Nv12ChromaHeight(data->height)));
+              fl_value_set_string_take(
+                  args, "formatCode",
+                  fl_value_new_int(data->nv12_format_code));
+              fl_value_set_string_take(args, "planes", planes);
+            } else {
+              fl_value_set_string_take(
+                  args, "bytes",
+                  fl_value_new_uint8_list(data->pixels, data->size));
+            }
 
             fl_method_channel_invoke_method(data->channel, "imageStreamFrame",
                                             args, nullptr, nullptr, nullptr);
@@ -508,10 +848,21 @@ gboolean Camera::OnBusMessage(GstBus* bus, GstMessage* msg,
       // C-2: load state_ atomically.
       CameraState s = self->state_.load();
       if (s == CameraState::kInitializing) {
-        self->RespondToPendingInit(false, err->message);
+        // With a requested format, the camera refused it.
+        self->RespondToPendingInit(false, err->message,
+                                   self->has_capture_request_
+                                       ? "capture_format_failed"
+                                       : "initialization_failed");
         self->state_.store(CameraState::kCreated);
       } else if (s == CameraState::kRunning || s == CameraState::kPaused) {
-        self->SendError(err->message);
+        bool first = false;
+        if (!self->record_handler_->HandleMicrophoneError(msg, &first)) {
+          self->SendError(err->message);
+        } else if (first) {
+          self->SendError(std::string("The chosen microphone stopped, the "
+                                      "recording goes on without sound: ") +
+                          err->message);
+        }
       }
 
       g_error_free(err);
@@ -542,6 +893,7 @@ gboolean Camera::OnInitTimeout(gpointer user_data) {
     if (self->pipeline_) {
       gst_element_set_state(self->pipeline_, GST_STATE_NULL);
     }
+    self->ReleaseFrameRate();
     self->state_.store(CameraState::kCreated);
   }
   return G_SOURCE_REMOVE;
@@ -637,7 +989,8 @@ void Camera::TakePicture(FlMethodCall* method_call) {
   g_object_unref(task);
 }
 
-void Camera::StartVideoRecording(FlMethodCall* method_call) {
+void Camera::StartVideoRecording(FlMethodCall* method_call,
+                                 const microphones::Microphone* microphone) {
   CameraState s = state_.load();
   if (s != CameraState::kRunning && s != CameraState::kPaused) {
     g_info("[camera_desktop] Camera %d: StartVideoRecording called but camera"
@@ -648,17 +1001,18 @@ void Camera::StartVideoRecording(FlMethodCall* method_call) {
     return;
   }
 
-  // Set up the recording branch on first use.
+  // Choose the encoder and settings; StartRecording builds the branch.
   if (!record_handler_->is_recording()) {
     GError* error = nullptr;
     // H-2: load actual dimensions atomically, they are written from the
     // GStreamer streaming thread on first frame.
     if (!record_handler_->Setup(pipeline_, tee_,
                                 actual_width_.load(), actual_height_.load(),
-                                config_.target_fps,
+                                std::max(1, static_cast<int>(
+                                                std::lround(run_fps_))),
                                 config_.target_bitrate,
                                 config_.audio_bitrate,
-                                config_.enable_audio, &error)) {
+                                config_.enable_audio, microphone, &error)) {
       g_info("[camera_desktop] Camera %d: RecordHandler::Setup failed: %s",
              camera_id_, error ? error->message : "unknown error");
       g_autoptr(FlValue) details = fl_value_new_null();
@@ -668,10 +1022,6 @@ void Camera::StartVideoRecording(FlMethodCall* method_call) {
           nullptr);
       if (error) g_error_free(error);
       return;
-    }
-    if (config_.enable_audio && !record_handler_->has_audio()) {
-      SendError("Audio recording was requested but audio setup failed. "
-                "Recording will continue without audio.");
     }
   }
 
@@ -688,7 +1038,10 @@ void Camera::StartVideoRecording(FlMethodCall* method_call) {
   if (!record_handler_->StartRecording(tmp_path, &error)) {
     g_autoptr(FlValue) details = fl_value_new_null();
     fl_method_call_respond_error(
-        method_call, "recording_start_failed",
+        method_call,
+        g_error_matches(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND)
+            ? "microphone_unavailable"
+            : "recording_start_failed",
         error ? error->message : "Failed to start recording", details,
         nullptr);
     if (error) g_error_free(error);
@@ -697,6 +1050,10 @@ void Camera::StartVideoRecording(FlMethodCall* method_call) {
   }
 
   g_free(tmp_path);
+  if (config_.enable_audio && !record_handler_->has_audio()) {
+    SendError("Audio recording was requested but audio setup failed. "
+              "Recording will continue without audio.");
+  }
   fl_method_call_respond_success(method_call, fl_value_new_null(), nullptr);
 }
 
@@ -753,6 +1110,7 @@ void Camera::SetMirror(bool mirrored) {
   }
   g_info("[camera_desktop] Camera %d: SetMirror(%s)", camera_id_,
          mirrored ? "true" : "false");
+  mirrored_.store(mirrored);
   // GstVideoFlipMethod: 0 = none (identity), 4 = horizontal-flip
   g_object_set(videoflip_, "method", mirrored ? 4 : 0, nullptr);
 }
@@ -791,6 +1149,7 @@ void Camera::Dispose() {
     pipeline_ = nullptr;
     appsink_ = nullptr;
   }
+  ReleaseFrameRate();
 
   // Now safe: the GStreamer streaming thread is guaranteed to have exited
   // OnNewSample and will never access image_stream_buffer_ again.

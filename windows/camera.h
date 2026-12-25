@@ -20,7 +20,12 @@
 #include <thread>
 #include <vector>
 
+#include "auto_exposure_priority.h"
 #include "camera_texture.h"
+#include "capture_format_chooser.h"
+#include "frame_rate_hold.h"
+#include "mirror_transform.h"
+#include "pixel_utils.h"
 #include "record_handler.h"
 
 using Microsoft::WRL::ComPtr;
@@ -36,9 +41,11 @@ enum class CameraState {
 
 struct CameraConfig {
   std::wstring symbolic_link;
-  int  resolution_preset = 4;  // 0=low … 4=max
+  int  resolution_preset = 5;  // ResolutionPreset index: 0=low … 5=max
   bool enable_audio      = false;
-  int  target_fps        = 30;
+  int  target_fps        = 30;   // Recording encoder rate (5 to 60).
+  // MediaSettings.fps, the camera's rate; 0 when the app did not pass one.
+  double requested_fps   = 0.0;
   int  target_bitrate    = 0;  // <=0 means use dynamic default ladder.
   int  audio_bitrate     = 0;
 };
@@ -56,8 +63,32 @@ class Camera : public std::enable_shared_from_this<Camera> {
 
   int64_t RegisterTexture();
 
+  // |stream_format| is the image stream's frame format for the camera's
+  // lifetime (see pixel_utils::SelectStreamFormat), like the macOS capture
+  // session's pixel format. |fixed_frame_rate| asks the camera to hold its
+  // frame rate in dim light (see HoldFrameRate). |mirror| is
+  // CameraDesktopSettings.mirror: whether frames start out mirrored.
+  // |microphone_id| is CameraDesktopSettings.microphoneId, or empty for the
+  // system's default microphone.
   void Initialize(
-      std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
+      std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result,
+      pixel_utils::StreamFormat stream_format =
+          pixel_utils::StreamFormat::kBgra,
+      bool fixed_frame_rate = false,
+      const capture_format::Request* format_request = nullptr,
+      bool mirror = true,
+      const std::wstring& microphone_id = std::wstring());
+
+  // Turns horizontal mirroring of the camera's frames on or off while it
+  // runs: the preview, image stream, photos and recordings all follow, and
+  // the media type, size and frame rate stay as they are. False when the
+  // camera has no mirror effect (see AddMirrorEffects).
+  bool SetMirror(bool mirrored);
+
+  // The formats the camera listed when it was initialized (empty before),
+  // so availableCaptureFormats need not open a camera that is in use.
+  std::vector<capture_format::Format> ListedFormats();
+  const std::wstring& symbolic_link() const { return config_.symbolic_link; }
 
   void TakePicture(
       std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
@@ -93,10 +124,23 @@ class Camera : public std::enable_shared_from_this<Camera> {
   HRESULT CreateCaptureEngine();
   HRESULT FindBaseMediaTypes();
   HRESULT StartPreviewInternal();
+  // Adds a MirrorTransform capture source effect to every video stream the
+  // preview and record sinks read, so all of them get mirrored frames.
+  HRESULT AddMirrorEffects(IMFCaptureSource* source);
 
   void CompleteInit(bool success, const std::string& error,
-                    int width = 0, int height = 0);
+                    int width = 0, int height = 0,
+                    const std::string& error_code = "initialization_failed");
+  // The format |base_preview_media_type_| is, among |formats_|, at its rate.
+  void SetActiveFormatFromPreviewType();
   void FailAllPendingResults(const std::string& error);
+
+  // fixedFrameRate: turns off the camera's auto exposure priority so auto
+  // exposure can't lower the frame rate, and records whether it holds. A
+  // camera without the control is not held. ReleaseFrameRate sets the
+  // control back. Both run on COM (MTA) threads.
+  void HoldFrameRate(IMFMediaSource* source);
+  void ReleaseFrameRate();
 
   void DisposeInternal();
   void SendError(const std::string& description);
@@ -138,6 +182,32 @@ class Camera : public std::enable_shared_from_this<Camera> {
   int record_height_  = 0;
   int record_fps_     = 0;
 
+  // CameraDesktopSettings.captureFormat (set in Initialize, before the
+  // engine starts), the preview stream's formats, and the one in use with
+  // its rate (-1 when unknown), for the initialize result.
+  bool has_capture_request_ = false;
+  capture_format::Request capture_request_;
+  std::mutex formats_mutex_;
+  std::vector<capture_format::Format> formats_;
+  int active_format_ = -1;
+  double active_fps_ = 0.0;
+  // CameraDesktopSettings.microphoneId (set in Initialize, before the engine
+  // starts), or empty for the system's default. Always empty without
+  // enableAudio.
+  std::wstring microphone_id_;
+  // Set by CreateCaptureEngine, FindBaseMediaTypes and StartPreviewInternal
+  // when a request fails:
+  // the initialize error to report instead of the generic one.
+  std::string init_error_code_;
+  std::string init_error_message_;
+
+  // ── Mirroring (CameraDesktopSettings.mirror, setMirror) ─────────────────
+  std::atomic<bool> mirrored_{true};
+  std::mutex mirror_mutex_;
+  std::vector<Microsoft::WRL::ComPtr<MirrorTransform>> mirror_effects_;
+  // Set once StartPreviewInternal has tried to add the effects.
+  bool mirror_effects_tried_ = false;
+
   // ── Recording ──────────────────────────────────────────────────────────
   std::unique_ptr<RecordHandler> record_handler_;
   std::wstring                   current_record_path_;
@@ -149,7 +219,7 @@ class Camera : public std::enable_shared_from_this<Camera> {
   std::atomic<bool> preview_paused_{false};
   std::atomic<bool> image_streaming_{false};
 
-  // ── Latest frame for photo capture (natural BGRA) ─────────────────────
+  // ── Latest frame for photo capture (BGRA, mirrored like the preview) ──
   std::vector<uint8_t> latest_frame_;
   std::mutex           latest_frame_mutex_;
 
@@ -184,9 +254,12 @@ class Camera : public std::enable_shared_from_this<Camera> {
     int32_t  width;
     int32_t  height;
     int32_t  bytes_per_row;
-    int32_t  format;   // 0=BGRA, 1=RGBA
+    int32_t  format;   // 0=BGRA, 1=RGBA, 2=NV12 video, 3=NV12 full
     int32_t  ready;    // 1=Dart may read, 0=native writing
-    int32_t  _pad;
+    int32_t  plane1_bytes_per_row;  // NV12 CbCr plane, else 0
+    // BGRA: bytes_per_row * height. NV12: the Y plane (bytes_per_row *
+    // height) followed by the CbCr plane (plane1_bytes_per_row *
+    // ((height + 1) / 2)), as on macOS.
     uint8_t  pixels[1];
   };
 
@@ -195,12 +268,24 @@ class Camera : public std::enable_shared_from_this<Camera> {
   void (*image_stream_callback_)(int32_t)      = nullptr;
   int64_t            image_stream_sequence_    = 0;
   std::mutex         image_stream_ffi_mutex_;
+  // Set by Initialize before capture starts; read on the capture thread.
+  std::atomic<pixel_utils::StreamFormat> stream_format_{
+      pixel_utils::StreamFormat::kBgra};
+
+  // fixedFrameRate. The request is set by Initialize before the engine is
+  // created; the hold is made while creating it and released at dispose.
+  std::atomic<bool> fixed_frame_rate_requested_{false};
+  std::atomic<bool> frame_rate_held_{false};
+  std::mutex frame_rate_mutex_;
+  std::unique_ptr<frame_rate_hold::AutoExposurePriority> auto_exposure_priority_;
+  frame_rate_hold::HoldResult frame_rate_hold_;
 
   struct ImageStreamSlot {
-    std::vector<uint8_t> data;
+    std::vector<uint8_t> data;  // BGRA; ImageStreamLoop converts to NV12
     int  width  = 0;
     int  height = 0;
     bool dirty  = false;
+    pixel_utils::StreamFormat format = pixel_utils::StreamFormat::kBgra;
   };
   std::mutex              image_stream_mutex_;
   std::condition_variable image_stream_cv_;

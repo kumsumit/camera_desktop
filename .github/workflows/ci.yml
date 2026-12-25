@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'prep/**']
   pull_request:
-    branches: [main]
+    branches: [main, 'prep/**']
 
 jobs:
   analyze:
@@ -16,6 +16,7 @@ jobs:
           channel: stable
       - run: flutter pub get
       - run: flutter analyze
+      - run: dart format --output=none --set-exit-if-changed .
 
   test-dart:
     runs-on: ubuntu-latest
@@ -44,6 +45,11 @@ jobs:
             libgstreamer-plugins-base1.0-dev \
             gstreamer1.0-plugins-good \
             libmpv-dev
+      - name: Prefetch media_kit native archives
+        uses: ./.github/actions/prefetch-media-kit
+        with:
+          platform: linux
+          dest: build/linux/x64/release
       - run: cd example && flutter build linux
 
   build-macos:
@@ -53,6 +59,10 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+      - name: Prefetch media_kit native archives
+        uses: ./.github/actions/prefetch-media-kit
+        with:
+          platform: macos
       - run: cd example && flutter build macos
 
   test-macos-native:
@@ -62,6 +72,10 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+      - name: Prefetch media_kit native archives
+        uses: ./.github/actions/prefetch-media-kit
+        with:
+          platform: macos
       - run: cd example && flutter build macos --debug
       - name: Run XCTests
         run: |
@@ -137,6 +151,11 @@ jobs:
         shell: cmd
         run: cl /c /WX /utf-8 /nologo ci\cp936_repro.cpp
 
+      - name: Prefetch media_kit native archives
+        uses: ./.github/actions/prefetch-media-kit
+        with:
+          platform: windows
+          dest: build/windows/x64
       - name: Build the example (generates the plugin vcxproj)
         run: cd example && flutter build windows
 
@@ -160,7 +179,9 @@ jobs:
 
   # Pure C++ unit tests for the pixel helpers behind the image stream (issue
   # #9): channel order, stride/bottom-up handling, and stream-vs-texture
-  # ordering. No Flutter or camera needed.
+  # ordering; for the Windows media type choice behind MediaSettings.fps; and
+  # for the row mirroring of the Windows mirror effect (setMirror).
+  # No Flutter or camera needed.
   test-native-linux:
     runs-on: ubuntu-latest
     steps:
@@ -174,6 +195,45 @@ jobs:
               "test/native/${t}_pixel_utils_test.cc" -o "${t}_pixel_utils_test"
             "./${t}_pixel_utils_test"
           done
+          g++ -std=c++17 -Wall -Wextra -Werror -Wconversion \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iwindows -Itest/native \
+            test/native/windows_frame_rate_selection_test.cc \
+            -o windows_frame_rate_selection_test
+          ./windows_frame_rate_selection_test
+          g++ -std=c++17 -Wall -Wextra -Werror -Wconversion \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iwindows -Itest/native \
+            test/native/windows_mirror_utils_test.cc \
+            -o windows_mirror_utils_test
+          ./windows_mirror_utils_test
+          for t in linux windows; do
+            g++ -std=c++17 -Wall -Wextra -Werror -Wconversion \
+              -fsanitize=address,undefined -fno-sanitize-recover=all \
+              -I"$t" -Itest/native \
+              test/native/frame_rate_hold_test.cc -o "${t}_frame_rate_hold_test"
+            "./${t}_frame_rate_hold_test"
+          done
+          for t in linux windows; do
+            g++ -std=c++17 -Wall -Wextra -Werror -Wconversion \
+              -fsanitize=address,undefined -fno-sanitize-recover=all \
+              -I"$t" -Itest/native \
+              test/native/capture_format_chooser_test.cc \
+              -o "${t}_capture_format_chooser_test"
+            "./${t}_capture_format_chooser_test"
+          done
+          g++ -std=c++17 -Wall -Wextra -Werror -Wconversion \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Ilinux -Itest/native \
+            test/native/linux_microphone_rules_test.cc \
+            -o linux_microphone_rules_test
+          ./linux_microphone_rules_test
+      # -O3, as Flutter's Linux template builds release apps and plugins.
+      - name: Time the yuv420 (NV12) stream conversion
+        run: |
+          g++ -std=c++17 -O3 -Wall -Wextra -Werror -Wconversion -Ilinux \
+            test/native/nv12_benchmark.cc -o nv12_benchmark
+          ./nv12_benchmark
 
   test-native-windows:
     runs-on: windows-latest
@@ -184,12 +244,35 @@ jobs:
         shell: cmd
         run: |
           cl /nologo /std:c++17 /W4 /WX /EHsc /utf-8 /Iwindows /Itest\native test\native\windows_pixel_utils_test.cc /Fe:windows_pixel_utils_test.exe || exit /b 1
-          windows_pixel_utils_test.exe
+          windows_pixel_utils_test.exe || exit /b 1
+          cl /nologo /std:c++17 /W4 /WX /EHsc /utf-8 /Iwindows /Itest\native test\native\windows_frame_rate_selection_test.cc /Fe:windows_frame_rate_selection_test.exe || exit /b 1
+          windows_frame_rate_selection_test.exe || exit /b 1
+          cl /nologo /std:c++17 /W4 /WX /EHsc /utf-8 /Iwindows /Itest\native test\native\frame_rate_hold_test.cc /Fe:windows_frame_rate_hold_test.exe || exit /b 1
+          windows_frame_rate_hold_test.exe || exit /b 1
+          cl /nologo /std:c++17 /W4 /WX /EHsc /utf-8 /Iwindows /Itest\native test\native\capture_format_chooser_test.cc /Fe:windows_capture_format_chooser_test.exe || exit /b 1
+          windows_capture_format_chooser_test.exe || exit /b 1
+          cl /nologo /std:c++17 /W4 /WX /EHsc /utf-8 /Iwindows /Itest\native test\native\windows_mirror_utils_test.cc /Fe:windows_mirror_utils_test.exe || exit /b 1
+          windows_mirror_utils_test.exe
+      # /O2, as CMake builds Windows release apps and plugins.
+      - name: Time the yuv420 (NV12) stream conversion
+        shell: cmd
+        run: |
+          cl /nologo /std:c++17 /O2 /W4 /WX /EHsc /utf-8 /Iwindows test\native\nv12_benchmark.cc /Fe:nv12_benchmark.exe || exit /b 1
+          nv12_benchmark.exe
 
   # End-to-end image stream check on Linux without real hardware: a
   # v4l2loopback virtual camera is fed a solid red picture, and the example's
   # integration test asserts the streamed bytes are really BGRA (red in byte 2)
-  # on both the FFI and MethodChannel paths.
+  # on both the FFI and MethodChannel paths, and that yuv420 streams are NV12
+  # with BT.601 red in both ranges. A second test measures the rate
+  # MediaSettings.fps delivers, and that CameraDesktopSettings.fixedFrameRate
+  # is reported not held (the loopback camera has no auto exposure priority).
+  # Last, two loopback cameras fed different formats (YUY2 640x480 at 30 fps
+  # and UYVY 320x240 at 15 fps) check capture format listing and
+  # selection (CameraDesktopSettings.captureFormat). Then one camera is fed a
+  # red | blue picture, and the mirror test checks frames, photos and
+  # recordings are mirrored by default, unmirrored with
+  # CameraDesktopSettings.mirror false, and follow setMirror.
   test-linux-stream-e2e:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -215,10 +298,15 @@ jobs:
             gstreamer1.0-plugins-good \
             gstreamer1.0-tools \
             libmpv-dev \
-            xvfb v4l-utils \
+            xvfb v4l-utils ffmpeg \
             "linux-headers-$(uname -r)" \
             $extra \
             v4l2loopback-dkms
+      - name: Prefetch media_kit native archives
+        uses: ./.github/actions/prefetch-media-kit
+        with:
+          platform: linux
+          dest: build/linux/x64/debug
       - name: Create a virtual camera
         run: |
           sudo modprobe videodev
@@ -231,48 +319,204 @@ jobs:
           ls -l /dev/video*
       - name: Feed it a solid red picture
         run: |
-          sudo nohup gst-launch-1.0 -q videotestsrc pattern=red is-live=true \
-            ! video/x-raw,format=YUY2,width=640,height=480,framerate=30/1 \
-            ! v4l2sink device=/dev/video10 > feeder.log 2>&1 &
-          # With exclusive_caps=1 the node only advertises CAPTURE once a
-          # producer is streaming, so wait for that before running the test.
-          for i in $(seq 1 30); do
-            if v4l2-ctl -d /dev/video10 --all 2>/dev/null \
-                | grep -q "Video Capture"; then
-              break
-            fi
-            sleep 1
-          done
-          sudo chmod 666 /dev/video10
-          ls -l /dev/video10
+          # ci/fake_camera.sh says why this is not a gst-launch v4l2sink. Each
+          # test step below first checks that the feeder is still running.
+          ci/fake_camera.sh start /dev/video10 yuyv422 640 480 30 red
           v4l2-ctl -d /dev/video10 --all | head -40
-          v4l2-ctl -d /dev/video10 --all | grep -q "Video Capture" \
-            || { echo "::error::virtual camera is not producing frames"; cat feeder.log; exit 1; }
       - name: Run the stream format integration test
         run: |
+          ci/fake_camera.sh check
           cd example
           xvfb-run -a flutter test integration_test/image_stream_format_test.dart \
             -d linux --dart-define=EXPECT_RED_CAMERA=true
-      - name: Feeder log
+      - name: Run the yuv420 (NV12) stream integration test
+        run: |
+          ci/fake_camera.sh check
+          cd example
+          xvfb-run -a flutter test integration_test/image_stream_yuv420_test.dart \
+            -d linux --dart-define=EXPECT_RED_CAMERA=true
+      - name: Run the frame rate integration test
+        run: |
+          ci/fake_camera.sh check
+          cd example
+          xvfb-run -a flutter test integration_test/frame_rate_test.dart \
+            -d linux --dart-define=FRAME_RATE_TEST_CAMERA=linux-loopback
+      - name: Create two virtual cameras in different formats
+        run: |
+          ci/fake_camera.sh stop
+          for i in $(seq 1 10); do
+            sudo rmmod v4l2loopback 2>/dev/null && break
+            sleep 1
+          done
+          sudo modprobe v4l2loopback devices=2 video_nr=10,11 \
+            card_label="CI Camera A","CI Camera B" exclusive_caps=1,1
+          sudo udevadm settle
+          sudo chmod 666 /dev/video10 /dev/video11
+          ci/fake_camera.sh start /dev/video10 yuyv422 640 480 30 red
+          ci/fake_camera.sh start /dev/video11 uyvy422 320 240 15 green
+          for dev in /dev/video10 /dev/video11; do
+            v4l2-ctl -d "$dev" --all | head -30
+            v4l2-ctl -d "$dev" --list-formats-ext || true
+          done
+      - name: Run the capture format integration test
+        run: |
+          ci/fake_camera.sh check
+          cd example
+          xvfb-run -a flutter test integration_test/capture_format_test.dart \
+            -d linux --dart-define=CAPTURE_FORMAT_TEST_CAMERA=linux-loopback
+      - name: Run the resolution preset integration test
+        run: |
+          ci/fake_camera.sh check
+          cd example
+          xvfb-run -a flutter test integration_test/preset_size_test.dart \
+            -d linux --dart-define=PRESET_SIZE_TEST_CAMERA=linux-loopback
+      # Recording needs an H.264 encoder (x264enc) and h264parse, which the
+      # steps above do without.
+      - name: Install an H.264 encoder for the mirror test's recordings
+        run: |
+          sudo apt-get install -y \
+            gstreamer1.0-plugins-ugly gstreamer1.0-plugins-bad
+      - name: Feed the virtual camera a red | blue picture
+        run: |
+          ci/fake_camera.sh stop
+          for i in $(seq 1 10); do
+            sudo rmmod v4l2loopback 2>/dev/null && break
+            sleep 1
+          done
+          sudo modprobe v4l2loopback devices=1 video_nr=10 \
+            card_label="CI Split Camera" exclusive_caps=1
+          sudo udevadm settle
+          sudo chmod 666 /dev/video10
+          # Left half red, right half blue, as the camera sees it.
+          ci/fake_camera.sh start /dev/video10 yuyv422 640 480 30 red blue
+      - name: Run the mirror integration test
+        run: |
+          ci/fake_camera.sh check
+          cd example
+          xvfb-run -a flutter test integration_test/mirror_pattern_test.dart \
+            -d linux --dart-define=MIRROR_TEST_CAMERA=linux-loopback \
+            --dart-define=MIRROR_TEST_VIDEO_DIR="$GITHUB_WORKSPACE/mirror-videos"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check the mirror test's recordings
+        run: |
+          pip install opencv-python-headless
+          python ci/check_mirrored_video.py mirror-videos 640 480
+      - name: Feeder state and logs
         if: always()
-        run: cat feeder.log || true
+        run: ci/fake_camera.sh logs
+
+  # Microphone selection on Linux, on both sound servers: two microphones, each
+  # with its own tone (ci/fake_microphones.sh). The integration test records
+  # with each of them chosen, and with none, whichever is the default, and
+  # finds in the recordings which one was heard. It also unplugs the chosen one
+  # before and during a recording.
+  test-linux-microphones:
+    name: test-linux-microphones (${{ matrix.server }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        server: [pulseaudio, pipewire]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Install Linux dependencies, v4l2loopback and the sound server
+        run: |
+          sudo apt-get update
+          # As in test-linux-stream-e2e.
+          extra="linux-modules-extra-$(uname -r)"
+          apt-cache show "$extra" > /dev/null 2>&1 || extra=""
+          case ${{ matrix.server }} in
+            pulseaudio) server="pulseaudio" ;;
+            pipewire) server="pipewire pipewire-pulse wireplumber" ;;
+          esac
+          sudo apt-get install -y \
+            clang cmake ninja-build pkg-config \
+            libgtk-3-dev \
+            libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-base \
+            gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-ugly \
+            gstreamer1.0-plugins-bad \
+            gstreamer1.0-pulseaudio \
+            gstreamer1.0-tools \
+            libmpv-dev \
+            pulseaudio-utils $server \
+            xvfb v4l-utils ffmpeg \
+            "linux-headers-$(uname -r)" \
+            $extra \
+            v4l2loopback-dkms
+      - name: Prefetch media_kit native archives
+        uses: ./.github/actions/prefetch-media-kit
+        with:
+          platform: linux
+          dest: build/linux/x64/debug
+      - name: Create a virtual camera
+        run: |
+          sudo modprobe videodev
+          sudo modprobe v4l2loopback devices=1 video_nr=10 \
+            card_label="CI Camera" exclusive_caps=1
+          sudo udevadm settle
+          sudo chmod 666 /dev/video10
+          ci/fake_camera.sh start /dev/video10 yuyv422 640 480 30 red
+      - name: Create two microphones
+        run: ci/fake_microphones.sh start ${{ matrix.server }}
+      - name: Run the microphone integration test
+        run: |
+          ci/fake_camera.sh check
+          cd example
+          xvfb-run -a flutter test integration_test/microphone_test.dart \
+            -d linux --dart-define=MICROPHONE_TEST=true \
+            --dart-define=MICROPHONE_TEST_440=fake_mic_440 \
+            --dart-define=MICROPHONE_TEST_1000=fake_mic_1000 \
+            --dart-define=MICROPHONE_TEST_TOOL="$GITHUB_WORKSPACE/ci/fake_microphones.sh"
+      - name: Feeder and sound server logs
+        if: always()
+        run: |
+          ci/fake_camera.sh logs
+          ci/fake_microphones.sh logs
 
   # End-to-end image stream check on Windows without a webcam: the plugin is
-  # built with a test-only fake camera (solid red YUY2 frames, see
-  # windows/fake_camera_source.h) that feeds the real Media Foundation capture
-  # engine, and the integration test asserts the streamed bytes are really
-  # BGRA (red in byte 2) on both the FFI and MethodChannel paths.
+  # built with a test-only fake camera (solid red YUY2 frames at 15, 30 or 60
+  # fps, see windows/fake_camera_source.h) that feeds the real Media
+  # Foundation capture engine, and the integration test asserts the streamed
+  # bytes are really BGRA (red in byte 2) on both the FFI and MethodChannel
+  # paths, and that yuv420 streams are NV12 with BT.601 red in both ranges. A
+  # second test measures the rate MediaSettings.fps delivers, and that
+  # CameraDesktopSettings.fixedFrameRate turns the fake camera's auto exposure
+  # priority off, is reported held, and is set back at dispose. A third lists
+  # the fake camera's capture formats (YUY2 and NV12, in three sizes) and
+  # captures in the ones CameraDesktopSettings.captureFormat selects. A fourth
+  # adds NV12 sizes up to 5000x4000 (CAMERA_DESKTOP_FAKE_CAMERA_LARGE_SIZES)
+  # and checks the size every ResolutionPreset selects. A fifth shows the
+  # fake camera a red | blue picture (CAMERA_DESKTOP_FAKE_CAMERA_PATTERN) and
+  # checks frames, photos and recordings are mirrored by default, unmirrored
+  # with CameraDesktopSettings.mirror false, and follow setMirror, in YUY2 and
+  # again in motion JPEG (CAMERA_DESKTOP_FAKE_CAMERA_MJPG). Last, what can be
+  # checked of microphone selection without a microphone.
   test-windows-stream-e2e:
     runs-on: windows-latest
     timeout-minutes: 30
     env:
       CAMERA_DESKTOP_FAKE_CAMERA: "1"
       CAMERA_DESKTOP_LOG: "1"
+      CAMERA_DESKTOP_FAKE_CAMERA_CONTROL_LOG: ${{ github.workspace }}\fake-camera-control.log
     steps:
       - uses: actions/checkout@v5
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+      - name: Prefetch media_kit native archives
+        uses: ./.github/actions/prefetch-media-kit
+        with:
+          platform: windows
+          dest: build/windows/x64
       - name: Media Foundation diagnostics
         shell: pwsh
         run: |
@@ -287,7 +531,102 @@ jobs:
           flutter test integration_test/image_stream_format_test.dart \
             -d windows --dart-define=EXPECT_RED_CAMERA=true -v 2>&1 \
             | tee ../e2e.log | grep -E "stream-format-test|tests passed|failed|Error|Exception"
+      - name: Run the yuv420 (NV12) stream integration test
+        shell: bash
+        run: |
+          set -o pipefail
+          cd example
+          flutter test integration_test/image_stream_yuv420_test.dart \
+            -d windows --dart-define=EXPECT_RED_CAMERA=true -v 2>&1 \
+            | tee ../e2e-yuv420.log | grep -E "yuv420-test|tests passed|failed|Error|Exception"
+      - name: Run the frame rate integration test
+        shell: bash
+        run: |
+          set -o pipefail
+          cd example
+          flutter test integration_test/frame_rate_test.dart \
+            -d windows --dart-define=FRAME_RATE_TEST_CAMERA=windows-fake -v 2>&1 \
+            | tee ../e2e-fps.log | grep -E "frame-rate|tests passed|failed|Error|Exception"
+      - name: Run the capture format integration test
+        shell: bash
+        run: |
+          set -o pipefail
+          cd example
+          flutter test integration_test/capture_format_test.dart \
+            -d windows --dart-define=CAPTURE_FORMAT_TEST_CAMERA=windows-fake -v 2>&1 \
+            | tee ../e2e-capture-format.log | grep -E "capture-format|tests passed|failed|Error|Exception"
+      - name: Check fixedFrameRate set the fake camera's control back
+        shell: bash
+        run: |
+          log=fake-camera-control.log
+          cat "$log"
+          # Two fixedFrameRate sessions: each turns it off and sets it back.
+          [ "$(cat "$log")" = "$(printf 'auto exposure priority set to %s\n' 0 1 0 1)" ] \
+            || { echo "::error::the fake camera's auto exposure priority was not turned off and set back twice"; exit 1; }
+      - name: Run the resolution preset integration test
+        shell: bash
+        env:
+          CAMERA_DESKTOP_FAKE_CAMERA_LARGE_SIZES: "1"
+        run: |
+          set -o pipefail
+          cd example
+          flutter test integration_test/preset_size_test.dart \
+            -d windows --dart-define=PRESET_SIZE_TEST_CAMERA=windows-fake-large -v 2>&1 \
+            | tee ../e2e-preset-size.log | grep -E "preset-size|tests? passed|failed|Error|Exception"
+      - name: Run the mirror integration test
+        shell: bash
+        env:
+          CAMERA_DESKTOP_FAKE_CAMERA_PATTERN: split
+        run: |
+          set -o pipefail
+          cd example
+          flutter test integration_test/mirror_pattern_test.dart \
+            -d windows --dart-define=MIRROR_TEST_CAMERA=windows-fake \
+            --dart-define=MIRROR_TEST_VIDEO_DIR="$GITHUB_WORKSPACE/mirror-videos" -v 2>&1 \
+            | tee ../e2e-mirror.log | grep -E "mirror-pattern|tests? passed|failed|Error|Exception"
+      - name: Run the mirror integration test on a motion JPEG format
+        shell: bash
+        env:
+          CAMERA_DESKTOP_FAKE_CAMERA_PATTERN: split
+          CAMERA_DESKTOP_FAKE_CAMERA_MJPG: "1"
+        run: |
+          set -o pipefail
+          cd example
+          flutter test integration_test/mirror_pattern_test.dart \
+            -d windows --dart-define=MIRROR_TEST_CAMERA=windows-fake-mjpg \
+            --dart-define=MIRROR_TEST_VIDEO_DIR="$GITHUB_WORKSPACE/mirror-videos-mjpg" -v 2>&1 \
+            | tee ../e2e-mirror-mjpg.log | grep -E "mirror-pattern|tests? passed|failed|Error|Exception"
+      - name: Allow microphone access
+        shell: pwsh
+        run: |
+          foreach ($h in 'HKCU', 'HKLM') {
+            reg add "$h\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone" /v Value /t REG_SZ /d Allow /f
+          }
+      - name: Run the microphone integration test
+        shell: bash
+        run: |
+          set -o pipefail
+          cd example
+          flutter test integration_test/microphone_test.dart \
+            -d windows --dart-define=MICROPHONE_TEST=true -v 2>&1 \
+            | tee ../e2e-microphone.log | grep -E "\[microphone\]|tests? passed|failed|Error|Exception"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check the mirror test's recordings
+        shell: bash
+        run: |
+          pip install opencv-python-headless
+          python ci/check_mirrored_video.py mirror-videos 640 480
+          python ci/check_mirrored_video.py mirror-videos-mjpg 640 480
       - name: Plugin and fake camera log
         if: always()
         shell: bash
-        run: grep -E "camera_desktop/windows|stream-format-test|error C[0-9]|error LNK|warning C[0-9]" e2e.log | tail -120 || true
+        run: |
+          grep -E "camera_desktop/windows|stream-format-test|error C[0-9]|error LNK|warning C[0-9]" e2e.log | tail -120 || true
+          grep -E "camera_desktop/windows|yuv420-test|error C[0-9]|error LNK|warning C[0-9]" e2e-yuv420.log | tail -120 || true
+          grep -E "camera_desktop/windows|capture-format|error C[0-9]|error LNK|warning C[0-9]" e2e-capture-format.log | tail -200 || true
+          grep -E "camera_desktop/windows|preset-size|error C[0-9]|error LNK|warning C[0-9]" e2e-preset-size.log | tail -200 || true
+          grep -E "camera_desktop/windows|mirror-pattern|error C[0-9]|error LNK|warning C[0-9]" e2e-mirror.log | tail -200 || true
+          grep -E "camera_desktop/windows|mirror-pattern|error C[0-9]|error LNK|warning C[0-9]" e2e-mirror-mjpg.log | tail -200 || true
+          grep -E "camera_desktop/windows|\[microphone\]|error C[0-9]|error LNK|warning C[0-9]" e2e-microphone.log | tail -200 || true

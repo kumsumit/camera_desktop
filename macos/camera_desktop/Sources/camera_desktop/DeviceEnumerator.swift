@@ -7,7 +7,30 @@ struct DeviceInfo {
     let sensorOrientation: Int
 }
 
+struct MicrophoneInfo: Equatable {
+    let id: String
+    let name: String
+    let isDefault: Bool
+}
+
 class DeviceEnumerator {
+    /// The microphones for `CameraDesktopPlugin.availableMicrophones`.
+    static func enumerateMicrophones() -> [MicrophoneInfo] {
+        let devices = AVCaptureDevice.captureDevices(mediaType: .audio)
+        return microphones(devices.map { ($0.uniqueID, $0.localizedName) },
+                           defaultId: AVCaptureDevice.default(for: .audio)?.uniqueID)
+    }
+
+    /// Marks the default: the one `CameraSession` opens when none is chosen,
+    /// which is the first when the system names none.
+    static func microphones(_ devices: [(id: String, name: String)],
+                            defaultId: String?) -> [MicrophoneInfo] {
+        let chosen = defaultId ?? devices.first?.id
+        return devices.map {
+            MicrophoneInfo(id: $0.id, name: $0.name, isDefault: $0.id == chosen)
+        }
+    }
+
     /// Enumerates available video capture devices.
     static func enumerateDevices() -> [DeviceInfo] {
         let devices = AVCaptureDevice.captureDevices(mediaType: .video)
@@ -80,46 +103,5 @@ class DeviceEnumerator {
         }
         let startIdx = cameraName.index(after: parenStart)
         return String(cameraName[startIdx..<parenEnd])
-    }
-
-    /// Maps a resolution preset integer to an AVCaptureSession.Preset.
-    static func sessionPreset(for preset: Int) -> AVCaptureSession.Preset {
-        switch preset {
-        case 0: return .low
-        case 1: return .medium
-        case 2: return .high
-        case 3: return .hd1280x720
-        case 4, 5: return .hd1920x1080
-        default: return .high
-        }
-    }
-
-    /// Gets the actual output dimensions for a device with a given session preset.
-    static func outputDimensions(for device: AVCaptureDevice,
-                                  preset: AVCaptureSession.Preset) -> (width: Int, height: Int) {
-        let format = device.activeFormat
-        let desc = format.formatDescription
-        let dims = CMVideoFormatDescriptionGetDimensions(desc)
-        if dims.width > 0 && dims.height > 0 {
-            return (Int(dims.width), Int(dims.height))
-        }
-        // Fallback based on preset
-        if let target = targetDimensions(for: preset) {
-            return (Int(target.width), Int(target.height))
-        }
-        return (1280, 720)
-    }
-
-    /// Frame size a session preset stands for, following the sizes the Flutter
-    /// camera plugin documents for each ResolutionPreset. Nil keeps the device's
-    /// own format.
-    static func targetDimensions(for preset: AVCaptureSession.Preset) -> (width: Int32, height: Int32)? {
-        switch preset {
-        case .low: return (320, 240)
-        case .medium: return (640, 480)
-        case .high, .hd1280x720: return (1280, 720)
-        case .hd1920x1080: return (1920, 1080)
-        default: return nil
-        }
     }
 }

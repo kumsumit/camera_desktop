@@ -5,6 +5,17 @@ import 'dart:io';
 import 'package:camera_platform_interface/camera_platform_interface.dart';
 import 'package:flutter/foundation.dart';
 
+/// [ImageStreamBuffer.format] of a packed BGRA frame.
+const int imageStreamFormatBgra = 0;
+
+/// [ImageStreamBuffer.format] of a bi-planar 4:2:0 video range frame
+/// (`kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange`).
+const int imageStreamFormatNv12 = 2;
+
+/// [ImageStreamBuffer.format] of a bi-planar 4:2:0 full range frame
+/// (`kCVPixelFormatType_420YpCbCr8BiPlanarFullRange`).
+const int imageStreamFormatNv12FullRange = 3;
+
 /// FFI struct matching the native ImageStreamBuffer layout (32-byte header).
 ///
 /// Layout:
@@ -12,10 +23,16 @@ import 'package:flutter/foundation.dart';
 ///   int32_t width         (offset 8)
 ///   int32_t height        (offset 12)
 ///   int32_t bytes_per_row (offset 16)
-///   int32_t format        (offset 20)  -- 0=BGRA (all platforms), 1=RGBA
+///   int32_t format        (offset 20)  -- 0=BGRA, 1=RGBA, 2=NV12 video
+///                                         range, 3=NV12 full range
 ///   int32_t ready         (offset 24)  -- 1=Dart may read, 0=native writing
-///   int32_t _pad          (offset 28)
+///   int32_t plane1_bytes_per_row (offset 28) -- NV12 only, else unused
 ///   uint8_t pixels[]      (offset 32)
+///
+/// BGRA (every platform by default): one plane, `bytes_per_row * height`.
+/// NV12 (every platform with `ImageFormatGroup.yuv420`): the Y plane
+/// (`bytes_per_row * height`) followed by the interleaved CbCr plane
+/// (`plane1_bytes_per_row * ((height + 1) ~/ 2)`).
 final class ImageStreamBuffer extends Struct {
   /// Frame sequence number, incremented by native code for each new frame.
   @Int64()
@@ -33,7 +50,8 @@ final class ImageStreamBuffer extends Struct {
   @Int32()
   external int bytesPerRow;
 
-  /// Pixel format: 0 = BGRA, 1 = RGBA. All native backends write BGRA.
+  /// Pixel format: [imageStreamFormatBgra], 1 = RGBA (unused),
+  /// [imageStreamFormatNv12] or [imageStreamFormatNv12FullRange].
   @Int32()
   external int format;
 
@@ -41,10 +59,10 @@ final class ImageStreamBuffer extends Struct {
   @Int32()
   external int ready;
 
-  /// Padding for 8-byte alignment.
+  /// Bytes per row of the CbCr plane of an NV12 frame (unused otherwise;
+  /// this was padding before NV12 support).
   @Int32()
-  // ignore: unused_field
-  external int _pad;
+  external int plane1BytesPerRow;
 }
 
 /// Native function signature for retrieving the shared image buffer pointer.
@@ -137,6 +155,24 @@ class ImageStreamFfi implements ImageStreamPoller {
   /// verify the poller actually stops after the stream is torn down.
   @visibleForTesting
   int pollCount = 0;
+
+  /// Test hook run after the pixels are copied and before `ready` and
+  /// `sequence` are re-checked, so a unit test can model native code
+  /// overwriting the buffer while Dart copies it (a torn read).
+  @visibleForTesting
+  void Function()? debugOnPixelsCopied;
+
+  /// Creates a poller that reads the shared buffer returned by [getBuffer]
+  /// instead of the native library, so unit tests can exercise the frame read
+  /// path with a buffer they allocate. Registering and unregistering the
+  /// native callback do nothing.
+  @visibleForTesting
+  factory ImageStreamFfi.forTesting(Pointer<Void> Function() getBuffer) =>
+      ImageStreamFfi._(0, (_) => getBuffer(), (_, _) {}, (_) {}, nullptr);
+
+  /// Polls the shared buffer once, as one tick of the poll timer does.
+  @visibleForTesting
+  void pollOnce() => _pollForFrame();
 
   /// Attempts to set up the FFI image stream.
   ///
@@ -250,17 +286,39 @@ class ImageStreamFfi implements ImageStreamPoller {
     final height = buf.height;
     final bytesPerRow = buf.bytesPerRow;
     final format = buf.format;
-    final dataSize = bytesPerRow * height;
+    final plane1BytesPerRow = buf.plane1BytesPerRow;
+    final nv12 =
+        format == imageStreamFormatNv12 ||
+        format == imageStreamFormatNv12FullRange;
+    final plane0Size = bytesPerRow * height;
+    final plane1Size = nv12 ? plane1BytesPerRow * ((height + 1) ~/ 2) : 0;
 
     final pixelsPtr = bufPtr.cast<Uint8>() + sizeOf<ImageStreamBuffer>();
-    final nativeView = pixelsPtr.asTypedList(dataSize);
+    final plane0 = Uint8List.fromList(pixelsPtr.asTypedList(plane0Size));
+    final plane1 = nv12
+        ? Uint8List.fromList((pixelsPtr + plane0Size).asTypedList(plane1Size))
+        : null;
 
-    final bytes = Uint8List.fromList(nativeView);
-
+    debugOnPixelsCopied?.call();
     if (buf.ready != 1 || buf.sequence != sequence) return;
     _lastSequence = sequence;
 
-    final rawFormat = format == 0 ? 'BGRA' : 'RGBA';
+    if (plane1 != null) {
+      controller.add(
+        nv12CameraImage(
+          width: width,
+          height: height,
+          fullRange: format == imageStreamFormatNv12FullRange,
+          yBytes: plane0,
+          yBytesPerRow: bytesPerRow,
+          cbcrBytes: plane1,
+          cbcrBytesPerRow: plane1BytesPerRow,
+        ),
+      );
+      return;
+    }
+
+    final rawFormat = format == imageStreamFormatBgra ? 'BGRA' : 'RGBA';
 
     controller.add(
       CameraImageData(
@@ -269,7 +327,7 @@ class ImageStreamFfi implements ImageStreamPoller {
         height: height,
         planes: [
           CameraImagePlane(
-            bytes: bytes,
+            bytes: plane0,
             bytesPerRow: bytesPerRow,
             bytesPerPixel: 4,
             width: width,
@@ -294,4 +352,54 @@ class ImageStreamFfi implements ImageStreamPoller {
     stop();
     _controller = null;
   }
+}
+
+/// `kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange` ('420v'), the
+/// [CameraImageFormat.raw] value of `ImageFormatGroup.yuv420` frames, as in
+/// `camera_avfoundation`.
+const int nv12VideoRangeFormatCode = 875704438;
+
+/// `kCVPixelFormatType_420YpCbCr8BiPlanarFullRange` ('420f'), the
+/// [CameraImageFormat.raw] value of `ImageFormatGroup.yuv420` frames with
+/// `CameraDesktopYuvRange.full`.
+const int nv12FullRangeFormatCode = 875704422;
+
+/// A bi-planar 4:2:0 frame laid out like `camera_avfoundation`'s
+/// `ImageFormatGroup.yuv420` frames: plane 0 is luma (Y, one byte per pixel),
+/// plane 1 is interleaved chroma (Cb, Cr) at half resolution in both
+/// directions. [fullRange] frames (luma 0-255) have [nv12FullRangeFormatCode]
+/// as their raw format, others [nv12VideoRangeFormatCode].
+CameraImageData nv12CameraImage({
+  required int width,
+  required int height,
+  bool fullRange = false,
+  required Uint8List yBytes,
+  required int yBytesPerRow,
+  required Uint8List cbcrBytes,
+  required int cbcrBytesPerRow,
+}) {
+  return CameraImageData(
+    format: CameraImageFormat(
+      ImageFormatGroup.yuv420,
+      raw: fullRange ? nv12FullRangeFormatCode : nv12VideoRangeFormatCode,
+    ),
+    width: width,
+    height: height,
+    planes: [
+      CameraImagePlane(
+        bytes: yBytes,
+        bytesPerRow: yBytesPerRow,
+        bytesPerPixel: 1,
+        width: width,
+        height: height,
+      ),
+      CameraImagePlane(
+        bytes: cbcrBytes,
+        bytesPerRow: cbcrBytesPerRow,
+        bytesPerPixel: 2,
+        width: (width + 1) ~/ 2,
+        height: (height + 1) ~/ 2,
+      ),
+    ],
+  );
 }

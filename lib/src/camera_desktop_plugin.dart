@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 import 'dart:math';
 
 import 'package:camera_platform_interface/camera_platform_interface.dart';
@@ -7,7 +6,10 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:stream_transform/stream_transform.dart';
 
+import 'camera_settings.dart';
+import 'capture_format.dart';
 import 'image_stream_ffi.dart';
+import 'microphone.dart';
 
 /// Desktop implementation of [CameraPlatform].
 ///
@@ -60,9 +62,13 @@ class CameraDesktopPlugin extends CameraPlatform {
     }
   }
 
-  /// Whether to mirror the preview horizontally (like a mirror).
-  /// Defaults to `true`. Set to `false` to show the unmirrored camera image.
-  @Deprecated('Mirroring is now handled at the native capture level.')
+  /// Has no effect: mirroring is done natively on every platform.
+  ///
+  /// Use [CameraDesktopSettings.mirror] before a camera is initialized, or
+  /// [setMirror] while it runs.
+  @Deprecated(
+    'Has no effect. Use CameraDesktopSettings.mirror or setMirror instead.',
+  )
   final bool mirrorPreview;
 
   /// Whether the native → Dart method-call handler has been installed.
@@ -82,6 +88,109 @@ class CameraDesktopPlugin extends CameraPlatform {
 
   /// Mapping from cameraId to textureId (separate to decouple lifecycles).
   final Map<int, int> _textureIds = {};
+
+  /// Settings from [setCameraSettings], by camera name.
+  final Map<String, CameraDesktopSettings> _settings = {};
+
+  /// Camera names, by camera id, to find a camera's settings at
+  /// initialization.
+  final Map<int, String> _cameraNames = {};
+
+  /// Cameras initialized to stream full-range `yuv420` frames: their
+  /// fallback frames are `'420f'`, everyone else's `'420v'`.
+  final Set<int> _fullRangeCameras = {};
+
+  /// Whether each initialized camera holds its frame rate.
+  final Map<int, bool> _frameRateFixed = {};
+
+  /// The format each initialized camera captures in, where reported.
+  final Map<int, CameraDesktopActiveCaptureFormat> _activeCaptureFormats = {};
+
+  /// Sets [camera]'s settings beyond the `camera` API (null: the defaults).
+  /// They apply when the camera is next initialized, including by a
+  /// `CameraController`, which creates and initializes a camera in one call.
+  ///
+  /// ```dart
+  /// (CameraPlatform.instance as CameraDesktopPlugin).setCameraSettings(
+  ///   camera,
+  ///   const CameraDesktopSettings(yuv420Range: CameraDesktopYuvRange.full),
+  /// );
+  /// ```
+  void setCameraSettings(
+    CameraDescription camera,
+    CameraDesktopSettings? settings,
+  ) {
+    if (settings == null) {
+      _settings.remove(camera.name);
+    } else {
+      _settings[camera.name] = settings;
+    }
+  }
+
+  /// Whether [cameraId] holds its frame rate in dim light, as asked with
+  /// [CameraDesktopSettings.fixedFrameRate]: false when it wasn't asked, or
+  /// when the camera or platform can't; null before the camera is
+  /// initialized. With a `CameraController`, pass its `cameraId`.
+  bool? isFrameRateFixed(int cameraId) => _frameRateFixed[cameraId];
+
+  /// Whether [camera] can list and select capture formats
+  /// ([availableCaptureFormats], [CameraDesktopSettings.captureFormat]):
+  /// true on macOS and Windows, and on Linux for V4L2 cameras; false for
+  /// Linux PipeWire cameras, and where the platform doesn't implement it.
+  Future<bool> supportsCaptureFormatSelection(CameraDescription camera) =>
+      _supportsCaptureFormatSelection(camera.name);
+
+  Future<bool> _supportsCaptureFormatSelection(String cameraName) async {
+    try {
+      return await _channel.invokeMethod<bool>(
+            'supportsCaptureFormatSelection',
+            {'cameraName': cameraName},
+          ) ??
+          false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
+  /// The formats [camera] can capture in, in the camera's own order, for
+  /// [CameraDesktopSettings.captureFormat]. Empty when
+  /// [supportsCaptureFormatSelection] is false.
+  Future<List<CameraDesktopCaptureFormat>> availableCaptureFormats(
+    CameraDescription camera,
+  ) async {
+    if (!await supportsCaptureFormatSelection(camera)) return const [];
+    try {
+      final result = await _channel.invokeListMethod<Map<Object?, Object?>>(
+        'availableCaptureFormats',
+        {'cameraName': camera.name},
+      );
+      return [...?result?.map(CameraDesktopCaptureFormat.fromMap)];
+    } on PlatformException catch (e) {
+      throw CameraException(e.code, e.message);
+    }
+  }
+
+  /// The format [cameraId] captures in, whether its resolution preset or its
+  /// [CameraDesktopSettings.captureFormat] selected it; null before the
+  /// camera is initialized, and where the platform doesn't report it. With a
+  /// `CameraController`, pass its `cameraId`.
+  CameraDesktopActiveCaptureFormat? activeCaptureFormat(int cameraId) =>
+      _activeCaptureFormats[cameraId];
+
+  /// The microphones that can record now, for
+  /// [CameraDesktopSettings.microphoneId]. Empty when there are none.
+  ///
+  /// Needs no microphone permission, and doesn't ask for it.
+  Future<List<CameraDesktopMicrophone>> availableMicrophones() async {
+    try {
+      final result = await _channel.invokeListMethod<Map<Object?, Object?>>(
+        'availableMicrophones',
+      );
+      return [...?result?.map(CameraDesktopMicrophone.fromMap)];
+    } on PlatformException catch (e) {
+      throw CameraException(e.code, e.message);
+    }
+  }
 
   /// Broadcast stream for all camera events, filtered by cameraId downstream.
   final StreamController<CameraEvent> _eventStreamController =
@@ -130,6 +239,18 @@ class CameraDesktopPlugin extends CameraPlatform {
         if (controller != null && !controller.isClosed) {
           final width = args['width']! as int;
           final height = args['height']! as int;
+          final planes = args['planes'] as List<Object?>?;
+          if (planes != null) {
+            final frame = _planarFrame(
+              args,
+              width,
+              height,
+              planes,
+              fullRange: _fullRangeCameras.contains(cameraId),
+            );
+            if (frame != null) controller.add(frame);
+            return;
+          }
           final bytesPerRow = args['bytesPerRow'] as int? ?? (width * 4);
           final bytes = args['bytes']! as Uint8List;
           controller.add(
@@ -153,6 +274,36 @@ class CameraDesktopPlugin extends CameraPlatform {
           );
         }
     }
+  }
+
+  /// Builds an NV12 MethodChannel fallback frame (`formatCode` + two
+  /// `planes`, sent by every platform for `ImageFormatGroup.yuv420`), or
+  /// returns null for any other planar layout. A [fullRange] camera sends
+  /// `'420f'` frames, others `'420v'`.
+  static CameraImageData? _planarFrame(
+    Map<Object?, Object?> args,
+    int width,
+    int height,
+    List<Object?> planes, {
+    required bool fullRange,
+  }) {
+    final expected = fullRange
+        ? nv12FullRangeFormatCode
+        : nv12VideoRangeFormatCode;
+    if (args['formatCode'] != expected || planes.length != 2) {
+      return null;
+    }
+    final y = planes[0]! as Map<Object?, Object?>;
+    final cbcr = planes[1]! as Map<Object?, Object?>;
+    return nv12CameraImage(
+      width: width,
+      height: height,
+      fullRange: fullRange,
+      yBytes: y['bytes']! as Uint8List,
+      yBytesPerRow: y['bytesPerRow']! as int,
+      cbcrBytes: cbcr['bytes']! as Uint8List,
+      cbcrBytesPerRow: cbcr['bytesPerRow']! as int,
+    );
   }
 
   /// Filters the global event stream to events for a specific [cameraId].
@@ -234,6 +385,7 @@ class CameraDesktopPlugin extends CameraPlatform {
       final cameraId = result!['cameraId'] as int;
       final textureId = result['textureId'] as int;
       _textureIds[cameraId] = textureId;
+      _cameraNames[cameraId] = cameraDescription.name;
       return cameraId;
     } on PlatformException catch (e) {
       throw CameraException(e.code, e.message);
@@ -245,11 +397,56 @@ class CameraDesktopPlugin extends CameraPlatform {
     int cameraId, {
     ImageFormatGroup imageFormatGroup = ImageFormatGroup.unknown,
   }) async {
+    final settings = _settings[_cameraNames[cameraId]];
+    final fullRange = settings?.yuv420Range == CameraDesktopYuvRange.full;
+    final fixedFrameRate = settings?.fixedFrameRate ?? false;
+    final captureFormat = settings?.captureFormat;
+    final mirror = settings?.mirror ?? true;
+    final microphoneId = settings?.microphoneId;
     try {
+      // Exact or fail: a request is never silently replaced by the preset.
+      if (captureFormat != null &&
+          !await _supportsCaptureFormatSelection(_cameraNames[cameraId]!)) {
+        throw PlatformException(
+          code: 'capture_format_unsupported',
+          message: 'This camera or platform cannot select capture formats',
+        );
+      }
+      // Not a choice of the default: the platforms could read it as one.
+      if (microphoneId == '') {
+        throw PlatformException(
+          code: 'microphone_unavailable',
+          message: 'The microphone id is empty',
+        );
+      }
       final result = await _channel.invokeMapMethod<String, dynamic>(
         'initialize',
-        {'cameraId': cameraId},
+        {
+          'cameraId': cameraId,
+          'imageFormatGroup': imageFormatGroup.name(),
+          // only when not the default
+          if (fullRange) 'yuv420Range': 'full',
+          if (fixedFrameRate) 'fixedFrameRate': true,
+          if (captureFormat != null) 'captureFormat': captureFormat.toMap(),
+          if (!mirror) 'mirror': false,
+          'microphoneId': ?microphoneId,
+        },
       );
+      final active = CameraDesktopActiveCaptureFormat.fromMap(
+        result?['captureFormat'] as Map<Object?, Object?>?,
+      );
+      if (active == null) {
+        _activeCaptureFormats.remove(cameraId);
+      } else {
+        _activeCaptureFormats[cameraId] = active;
+      }
+      // Platforms that can't hold the rate don't report it.
+      _frameRateFixed[cameraId] = result?['frameRateFixed'] == true;
+      if (fullRange && imageFormatGroup == ImageFormatGroup.yuv420) {
+        _fullRangeCameras.add(cameraId);
+      } else {
+        _fullRangeCameras.remove(cameraId);
+      }
       _eventStreamController.add(
         CameraInitializedEvent(
           cameraId,
@@ -289,6 +486,10 @@ class CameraDesktopPlugin extends CameraPlatform {
     } on PlatformException catch (_) {
     } finally {
       _textureIds.remove(cameraId);
+      _cameraNames.remove(cameraId);
+      _fullRangeCameras.remove(cameraId);
+      _frameRateFixed.remove(cameraId);
+      _activeCaptureFormats.remove(cameraId);
       final imageController = _imageStreamControllers.remove(cameraId);
       if (imageController != null && !imageController.isClosed) {
         imageController.close();
@@ -331,10 +532,9 @@ class CameraDesktopPlugin extends CameraPlatform {
 
   /// Builds the camera preview widget for the given [cameraId].
   ///
-  /// On macOS and Linux the native backend mirrors the texture, so the
-  /// [Texture] widget is returned as-is. On Windows, IMFCaptureEngine does
-  /// not mirror natively, so the texture is wrapped in a horizontal
-  /// [Transform] flip.
+  /// Every platform mirrors the frames natively (see [setMirror] and
+  /// [CameraDesktopSettings.mirror]), so the [Texture] widget is returned
+  /// as-is.
   @override
   Widget buildPreview(int cameraId) {
     final textureId = _textureIds[cameraId];
@@ -345,13 +545,7 @@ class CameraDesktopPlugin extends CameraPlatform {
             'Was createCamera called?',
       );
     }
-    final texture = Texture(textureId: textureId);
-    if (!Platform.isWindows) return texture;
-    return Transform(
-      alignment: Alignment.center,
-      transform: Matrix4.diagonal3Values(-1, 1, 1),
-      child: texture,
-    );
+    return Texture(textureId: textureId);
   }
 
   @override
@@ -378,9 +572,14 @@ class CameraDesktopPlugin extends CameraPlatform {
   ///
   /// On macOS, this sets `isVideoMirrored` on the AVCaptureConnection.
   /// On Linux, this toggles the `videoflip` GStreamer element's method.
-  /// On Windows, this returns a platform `unsupported` error.
+  /// On Windows, this toggles the plugin's capture source effect, which
+  /// mirrors frames before the preview, image stream, photo and record
+  /// paths.
   ///
-  /// Can be called while the camera is running, no restart needed.
+  /// Can be called while the camera is running, no restart needed. The
+  /// camera keeps its capture format, size and frame rate. To capture
+  /// unmirrored frames from the start, use [CameraDesktopSettings.mirror]
+  /// instead.
   /// Silently ignored via [MissingPluginException] if the native side
   /// has no handler for this platform.
   Future<void> setMirror(int cameraId, bool mirrored) async {

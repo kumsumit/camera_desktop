@@ -50,7 +50,12 @@ class CameraDesktopPlugin : public flutter::Plugin {
   // Helpers for individual methods.
   void HandleAvailableCameras(
       std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
+  void HandleAvailableMicrophones(
+      std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
   void HandleGetPlatformCapabilities(
+      std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
+  void HandleAvailableCaptureFormats(
+      const flutter::EncodableMap& args,
       std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
   void HandleCreate(
       const flutter::EncodableMap& args,

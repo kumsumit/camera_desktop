@@ -13,8 +13,10 @@
 #include <thread>
 #include <cstdint>
 
+#include "capture_formats.h"
 #include "device_enumerator.h"
 #include "logging.h"
+#include "microphones.h"
 
 CameraDesktopPlugin* CameraDesktopPlugin::instance_ = nullptr;
 
@@ -173,8 +175,15 @@ void CameraDesktopPlugin::HandleMethodCall(
 
   if (method == "availableCameras") {
     HandleAvailableCameras(std::move(result));
+  } else if (method == "availableMicrophones") {
+    HandleAvailableMicrophones(std::move(result));
   } else if (method == "getPlatformCapabilities") {
     HandleGetPlatformCapabilities(std::move(result));
+  } else if (method == "supportsCaptureFormatSelection") {
+    // Every Media Foundation camera lists its device media types.
+    result->Success(flutter::EncodableValue(true));
+  } else if (method == "availableCaptureFormats") {
+    HandleAvailableCaptureFormats(safe_args, std::move(result));
   } else if (method == "create") {
     HandleCreate(safe_args, std::move(result));
   } else if (method == "initialize") {
@@ -249,16 +258,102 @@ void CameraDesktopPlugin::HandleAvailableCameras(
   }).detach();
 }
 
+void CameraDesktopPlugin::HandleAvailableMicrophones(
+    std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+  auto* raw_result = result.release();
+  std::thread([raw_result]() {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> async_result(
+        raw_result);
+    flutter::EncodableList list;
+    for (const auto& microphone : microphones::List()) {
+      list.push_back(flutter::EncodableValue(flutter::EncodableMap{
+          {flutter::EncodableValue("id"),
+           flutter::EncodableValue(WideToUtf8(microphone.id))},
+          {flutter::EncodableValue("name"),
+           flutter::EncodableValue(WideToUtf8(microphone.name))},
+          {flutter::EncodableValue("isDefault"),
+           flutter::EncodableValue(microphone.is_default)},
+      }));
+    }
+    async_result->Success(flutter::EncodableValue(list));
+    CoUninitialize();
+  }).detach();
+}
+
 void CameraDesktopPlugin::HandleGetPlatformCapabilities(
     std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
   result->Success(flutter::EncodableValue(flutter::EncodableMap{
       {flutter::EncodableValue("supportsMirrorControl"),
-       flutter::EncodableValue(false)},
+       flutter::EncodableValue(true)},
       {flutter::EncodableValue("supportsVideoFpsControl"),
        flutter::EncodableValue(true)},
       {flutter::EncodableValue("supportsVideoBitrateControl"),
        flutter::EncodableValue(true)},
+      {flutter::EncodableValue("supportsAudioBitrateControl"),
+       flutter::EncodableValue(true)},
   }));
+}
+
+void CameraDesktopPlugin::HandleAvailableCaptureFormats(
+    const flutter::EncodableMap& args,
+    std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+  auto name_it = args.find(flutter::EncodableValue("cameraName"));
+  const std::string* camera_name =
+      name_it == args.end() ? nullptr
+                            : std::get_if<std::string>(&name_it->second);
+  if (!camera_name) {
+    result->Error("invalid_args", "cameraName is required");
+    return;
+  }
+  std::wstring symbolic_link = DeviceEnumerator::FindSymbolicLink(*camera_name);
+  if (symbolic_link.empty()) {
+    result->Error("camera_not_found", "Could not find camera: " + *camera_name);
+    return;
+  }
+
+  // A camera this plugin has open lists what it listed at initialize, since
+  // opening it a second time may fail while it streams.
+  std::vector<capture_format::Format> formats;
+  {
+    std::lock_guard<std::mutex> lk(cameras_mutex_);
+    for (const auto& [id, camera] : cameras_) {
+      if (camera->symbolic_link() != symbolic_link ||
+          camera->IsDisposedOrDisposing()) {
+        continue;
+      }
+      formats = camera->ListedFormats();
+      if (!formats.empty()) break;
+    }
+  }
+  auto respond = [](flutter::MethodResult<flutter::EncodableValue>* r,
+                    const std::vector<capture_format::Format>& list) {
+    flutter::EncodableList out;
+    for (const auto& f : list) {
+      out.push_back(flutter::EncodableValue(capture_formats::FormatToMap(f)));
+    }
+    r->Success(flutter::EncodableValue(out));
+  };
+  if (!formats.empty()) {
+    respond(result.get(), formats);
+    return;
+  }
+
+  auto* raw_result = result.release();
+  std::thread([raw_result, symbolic_link, respond]() {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> r(
+        raw_result);
+    std::vector<capture_format::Format> listed;
+    const HRESULT hr = capture_formats::ListCameraFormats(symbolic_link, &listed);
+    if (FAILED(hr)) {
+      r->Error("capture_format_failed",
+               "Could not list the camera's formats (" + HrToString(hr) + ")");
+    } else {
+      respond(r.get(), listed);
+    }
+    CoUninitialize();
+  }).detach();
 }
 
 void CameraDesktopPlugin::HandleCreate(
@@ -273,7 +368,7 @@ void CameraDesktopPlugin::HandleCreate(
 
   const int* resolution_preset_ptr =
       std::get_if<int>(&args.at(flutter::EncodableValue("resolutionPreset")));
-  int resolution_preset = resolution_preset_ptr ? *resolution_preset_ptr : 4;
+  int resolution_preset = resolution_preset_ptr ? *resolution_preset_ptr : 5;
 
   const bool* enable_audio_ptr = nullptr;
   auto audio_it = args.find(flutter::EncodableValue("enableAudio"));
@@ -282,15 +377,22 @@ void CameraDesktopPlugin::HandleCreate(
   }
   bool enable_audio = enable_audio_ptr ? *enable_audio_ptr : false;
 
+  // target_fps is the recording encoder's rate (30 when fps is not passed).
+  // requested_fps is the camera's rate, only when the app passed one
+  // (unclamped: the camera falls back to a rate it supports).
   int target_fps = 30;
+  double requested_fps = 0.0;
   auto fps_it = args.find(flutter::EncodableValue("fps"));
   if (fps_it != args.end()) {
     if (const int* fps_int = std::get_if<int>(&fps_it->second)) {
       target_fps = *fps_int;
+      requested_fps = static_cast<double>(*fps_int);
     } else if (const double* fps_double = std::get_if<double>(&fps_it->second)) {
       target_fps = static_cast<int>(*fps_double);
+      requested_fps = *fps_double;
     }
   }
+  if (requested_fps < 0.0) requested_fps = 0.0;
   if (target_fps < 5) target_fps = 5;
   if (target_fps > 60) target_fps = 60;
 
@@ -328,6 +430,7 @@ void CameraDesktopPlugin::HandleCreate(
            " preset=" + std::to_string(resolution_preset) +
            " audio=" + std::string(enable_audio ? "yes" : "no") +
            " fps=" + std::to_string(target_fps) +
+           " requested_fps=" + std::to_string(requested_fps) +
            " bitrate=" + std::to_string(target_bitrate));
 
   std::wstring symbolic_link = DeviceEnumerator::FindSymbolicLink(*camera_name);
@@ -343,6 +446,7 @@ void CameraDesktopPlugin::HandleCreate(
   config.resolution_preset = resolution_preset;
   config.enable_audio = enable_audio;
   config.target_fps = target_fps;
+  config.requested_fps = requested_fps;
   config.target_bitrate = target_bitrate;
   config.audio_bitrate = audio_bitrate;
 
@@ -417,7 +521,40 @@ void CameraDesktopPlugin::HandleInitialize(
     std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
   auto camera = FindCamera(args, result.get());
   if (!camera) return;
-  camera->Initialize(std::move(result));
+  auto string_arg = [&args](const char* key) -> const char* {
+    auto it = args.find(flutter::EncodableValue(key));
+    if (it == args.end()) return nullptr;
+    const auto* value = std::get_if<std::string>(&it->second);
+    return value ? value->c_str() : nullptr;
+  };
+  auto fixed_it = args.find(flutter::EncodableValue("fixedFrameRate"));
+  const bool* fixed_frame_rate =
+      fixed_it == args.end() ? nullptr : std::get_if<bool>(&fixed_it->second);
+  // CameraDesktopSettings.mirror: Dart sends it only when it is false.
+  auto mirror_it = args.find(flutter::EncodableValue("mirror"));
+  const bool* mirror =
+      mirror_it == args.end() ? nullptr : std::get_if<bool>(&mirror_it->second);
+  // CameraDesktopSettings.microphoneId: exactly this microphone, or fail.
+  const char* microphone_id = string_arg("microphoneId");
+  // CameraDesktopSettings.captureFormat: exactly this format, or fail.
+  capture_format::Request format_request;
+  auto format_it = args.find(flutter::EncodableValue("captureFormat"));
+  const bool has_format = format_it != args.end() &&
+                          !format_it->second.IsNull();
+  if (has_format &&
+      !capture_formats::ParseRequest(format_it->second, &format_request)) {
+    result->Error("invalid_args", "captureFormat needs a width and height");
+    return;
+  }
+  camera->Initialize(std::move(result),
+                     pixel_utils::SelectStreamFormat(
+                         string_arg("imageFormatGroup"),
+                         string_arg("yuv420Range")),
+                     fixed_frame_rate != nullptr && *fixed_frame_rate,
+                     has_format ? &format_request : nullptr,
+                     mirror == nullptr || *mirror,
+                     microphone_id ? Utf8ToWide(microphone_id)
+                                   : std::wstring());
 }
 
 void CameraDesktopPlugin::HandleTakePicture(
@@ -509,9 +646,12 @@ void CameraDesktopPlugin::HandleSetMirror(
     result->Error("invalid_args", "mirrored is required");
     return;
   }
-  (void)mirrored;
-
-  result->Error("unsupported", "Mirror control is not supported on Windows.");
+  if (!camera->SetMirror(*mirrored)) {
+    result->Error("mirror_failed",
+                  "This camera's frames could not be mirrored.");
+    return;
+  }
+  result->Success(flutter::EncodableValue(nullptr));
 }
 
 void CameraDesktopPlugin::HandleDispose(
