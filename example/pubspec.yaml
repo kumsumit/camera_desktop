@@ -3,7 +3,7 @@ description: Demonstrates how to use the camera_desktop plugin.
 publish_to: 'none'
 
 environment:
-  sdk: ^3.11.0
+  sdk: ^3.14.0
 
 dependencies:
   flutter:

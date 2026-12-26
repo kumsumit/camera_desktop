@@ -720,7 +720,7 @@ class CameraDesktopPlugin extends CameraPlatform {
       final path = await _channel.invokeMethod<String>('takePicture', {
         'cameraId': cameraId,
       });
-      return XFile(path!);
+      return FileSystemXFile(path!);
     } on PlatformException catch (e) {
       throw CameraException(e.code, e.message);
     }
@@ -765,7 +765,7 @@ class CameraDesktopPlugin extends CameraPlatform {
         {'cameraId': cameraId},
       );
       if (value is String) {
-        return XFile(value);
+        return FileSystemXFile(value);
       }
       final map = value as Map<dynamic, dynamic>;
       final path = map['path'] as String?;
@@ -775,7 +775,7 @@ class CameraDesktopPlugin extends CameraPlatform {
           'Native stopVideoRecording returned no output path.',
         );
       }
-      return XFile(path);
+      return FileSystemXFile(path);
     } on PlatformException catch (e) {
       throw CameraException(e.code, e.message);
     }

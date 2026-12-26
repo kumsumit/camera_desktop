@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:cross_file_io/cross_file_io.dart';
 import 'package:camera_platform_interface/camera_platform_interface.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -7,7 +8,13 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:camera_desktop/camera_desktop.dart';
 import 'package:camera_desktop/src/image_stream_ffi.dart';
 
+/// Every [XFile] these tests read a path from is backed by the file system.
+extension on XFile {
+  String get path => (this as FileSystemXFile).path;
+}
+
 void main() {
+  CrossFileIO.registerWith();
   TestWidgetsFlutterBinding.ensureInitialized();
 
   group('CameraDesktopPlugin', () {

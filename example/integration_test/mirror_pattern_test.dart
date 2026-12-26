@@ -50,6 +50,11 @@ const double _ciTolerance = 0.15;
 
 enum _Look { mirrored, unmirrored, other }
 
+/// Every [XFile] these tests read a path from is backed by the file system.
+extension on XFile {
+  String get path => (this as FileSystemXFile).path;
+}
+
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
 

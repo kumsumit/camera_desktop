@@ -23,6 +23,7 @@ dependencies:
   stream_transform: ^2.1.2
 
 dev_dependencies:
+  cross_file_io: ^1.0.0
   flutter_test:
     sdk: flutter
   flutter_lints: ^6.0.0

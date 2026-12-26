@@ -43,6 +43,11 @@ Matcher _throwsUnavailable(String id) => throwsA(
       .having((e) => e.description, 'description', contains(id)),
 );
 
+/// Every [XFile] these tests read a path from is backed by the file system.
+extension on XFile {
+  String get path => (this as FileSystemXFile).path;
+}
+
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
   final plugin = CameraPlatform.instance as CameraDesktopPlugin;

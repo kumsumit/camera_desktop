@@ -210,7 +210,7 @@ class _CameraExamplePageState extends State<CameraExamplePage> {
     try {
       final file = await _controller!.takePicture();
       if (!mounted) return;
-      _mediaStore.add(file.path, MediaType.photo);
+      _mediaStore.add((file as FileSystemXFile).path, MediaType.photo);
       setState(() => _errorMessage = null);
     } on CameraException catch (e) {
       if (!mounted) return;
@@ -261,7 +261,7 @@ class _CameraExamplePageState extends State<CameraExamplePage> {
     try {
       final file = await _controller!.stopVideoRecording();
       if (!mounted) return;
-      _mediaStore.add(file.path, MediaType.video);
+      _mediaStore.add((file as FileSystemXFile).path, MediaType.video);
       setState(() {
         _isStoppingRecording = false;
         _pendingVideos.removeWhere((p) => p.id == pendingId);
